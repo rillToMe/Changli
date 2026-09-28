@@ -1,15 +1,17 @@
-node_modules
+# Rust build artifacts
+/target
+
+# Secrets & runtime state
 .env
-auth
-auth.zip
-test_mistrall.js
-test-cerebras.js
-test-openrouter.js
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
 
-data
+# Data & logs (kompatibel dengan repo Node lama)
+data/
+logs/
 
-logs
-
-admin
-src/ai/rag/
-
+# OS
+.DS_Store
+Thumbs.db

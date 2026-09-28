@@ -1,0 +1,27 @@
+[package]
+name = "changli-infra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+changli-domain.workspace = true
+changli-app.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+base64.workspace = true
+regex.workspace = true
+dashmap.workspace = true
+qrcode.workspace = true
+dotenvy.workspace = true
+whatsapp-rust.workspace = true

@@ -41,10 +41,13 @@ impl Command for HelpCommand {
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        ctx.services
-            .messaging
-            .send_text(&ctx.chat, &format!("📖 Available Commands:\n\n{list}"))
-            .await?;
+        let tip = if ctx.is_group {
+            "Ketik @, pilih akun bot di grup, lalu tulis pertanyaanmu."
+        } else {
+            "Tandai akun bot atau awali pertanyaan dengan @nama, misalnya @Changli halo."
+        };
+        let help = format!("📖 Available Commands:\n\n{list}\n\n💬 Mau tanya AI? {tip}");
+        ctx.services.messaging.send_text(&ctx.chat, &help).await?;
         Ok(())
     }
 }

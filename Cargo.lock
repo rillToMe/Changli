@@ -318,6 +318,7 @@ dependencies = [
  "changli-domain",
  "chrono",
  "dashmap",
+ "diesel",
  "dotenvy",
  "qrcode",
  "regex",

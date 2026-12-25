@@ -29,6 +29,7 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 base64 = "0.22"
 regex = "1"
 dashmap = "6"
+diesel = { version = "2.3", default-features = false, features = ["sqlite"] }
 qrcode = "0.14"
 dotenvy = "0.15"
 # CATATAN: default whatsapp-rust mengaktifkan fitur `simd` yang memerlukan

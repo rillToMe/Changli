@@ -1,4 +1,4 @@
-//! Router: deteksi prefix/alias lalu pecah menjadi command + args.
+//! Router: prefix untuk command atau AI, mention langsung untuk AI.
 //!
 //! Menggantikan bagian parsing di `handler.js`.
 
@@ -10,8 +10,7 @@ pub struct Routed {
     pub prompt: String,
 }
 
-/// Cek apakah teks diawali salah satu alias. Mengembalikan panjang alias
-/// yang cocok (case-insensitive).
+/// Cek apakah teks diawali salah satu alias (case-insensitive).
 pub fn match_alias<'a>(text: &str, aliases: &'a [String]) -> Option<&'a str> {
     let lower = text.to_lowercase();
     aliases
@@ -21,9 +20,29 @@ pub fn match_alias<'a>(text: &str, aliases: &'a [String]) -> Option<&'a str> {
 }
 
 /// Pecah sisa teks setelah alias menjadi command + args.
-pub fn route(text: &str, aliases: &[String], known_command: impl Fn(&str) -> bool) -> Option<Routed> {
-    let alias = match_alias(text, aliases)?;
-    let prompt = text[alias.len()..].trim().to_string();
+pub fn route(
+    text: &str,
+    aliases: &[String],
+    known_command: impl Fn(&str) -> bool,
+) -> Option<Routed> {
+    route_message(text, false, aliases, known_command)
+}
+
+/// Hanya prefix eksplisit yang boleh menjalankan command seperti `clear`.
+pub fn route_message(
+    text: &str,
+    mentions_bot: bool,
+    aliases: &[String],
+    known_command: impl Fn(&str) -> bool,
+) -> Option<Routed> {
+    let alias = match_alias(text, aliases);
+    let prompt = match alias {
+        Some(prefix) => text.get(prefix.len()..)?,
+        None if mentions_bot => text,
+        None => return None,
+    }
+    .trim()
+    .to_string();
     if prompt.is_empty() {
         return None;
     }
@@ -32,7 +51,7 @@ pub fn route(text: &str, aliases: &[String], known_command: impl Fn(&str) -> boo
     let first = parts.next().unwrap_or("");
     let command_name = first.to_lowercase();
 
-    if known_command(&command_name) {
+    if alias.is_some() && known_command(&command_name) {
         let args: Vec<String> = parts.map(|s| s.to_string()).collect();
         Some(Routed {
             command_name: Some(command_name),
@@ -88,5 +107,21 @@ mod tests {
     #[test]
     fn rejects_empty_prompt() {
         assert!(route(".ai", &aliases(), known).is_none());
+    }
+
+    #[test]
+    fn mention_calls_ai_even_when_prompt_starts_with_command_name() {
+        let r = route_message("help aku belajar Rust", true, &aliases(), known).unwrap();
+        assert_eq!(r.command_name, None);
+        assert_eq!(r.prompt, "help aku belajar Rust");
+        assert!(route_message("   ", true, &aliases(), known).is_none());
+    }
+
+    #[test]
+    fn explicit_command_still_works_with_mention() {
+        let r = route_message(".ai ping", true, &aliases(), known).unwrap();
+        assert_eq!(r.command_name.as_deref(), Some("ping"));
+        assert!(route_message(".ai", true, &aliases(), known).is_none());
+        assert!(route_message("@Changli halo", false, &aliases(), known).is_none());
     }
 }

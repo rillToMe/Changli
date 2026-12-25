@@ -11,6 +11,7 @@ use super::traits::{Flow, Middleware};
 use crate::ai::context::build_context;
 use crate::ai::prompt::COMPRESS_PROMPT;
 use crate::context::CommandContext;
+use crate::ports::messaging::MediaHandle;
 
 /// Ambang jumlah pesan sebelum memory dikompresi.
 const COMPRESS_THRESHOLD: usize = 20;
@@ -49,22 +50,29 @@ impl AiFallbackMiddleware {
             .send_text(&ctx.chat, "Sedang menganalisis gambar… ⏳")
             .await?;
 
-        let handle = crate::ports::messaging::MediaHandle::Direct {
-            message_id: ctx.message_id.clone(),
+        let message_id = ctx.message_id.clone();
+        let (handle, mime_type) = match &ctx.quoted_image {
+            Some(image) => (MediaHandle::Quoted { message_id }, image.mimetype.clone()),
+            None => (MediaHandle::Direct { message_id }, "image/jpeg".to_string()),
         };
         let base64 = svc.messaging.download_image_base64(&handle).await?;
 
         let request = VisionRequest {
             prompt: ctx.prompt.clone(),
             base64_image: base64,
-            mime_type: "image/jpeg".to_string(),
+            mime_type,
         };
 
         match svc.vision.analyze_image(&request).await {
             Ok(result) => {
                 svc.messaging.send_text(&ctx.chat, &result.text).await?;
-                self.record(ctx, &format!("[Kirim gambar] {}", ctx.prompt), &result.text, result.usage)
-                    .await?;
+                self.record(
+                    ctx,
+                    &format!("[Kirim gambar] {}", ctx.prompt),
+                    &result.text,
+                    result.usage,
+                )
+                .await?;
             }
             Err(err) => {
                 tracing::error!("vision error: {err:#}");

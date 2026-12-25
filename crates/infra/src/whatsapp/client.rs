@@ -7,15 +7,17 @@
 //! diisi tepat setelah build (sebelum `run`, sehingga tidak ada pesan yang
 //! diproses dengan services kosong).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 use changli_app::Services;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::types::events::ConnectFailureReason;
 
 use crate::config::Config;
 use crate::whatsapp::event::handle_message;
 use crate::whatsapp::media::MediaCache;
+use crate::whatsapp::session::{SessionStart, open_store};
 
 /// Render QR payload ke terminal.
 ///
@@ -36,14 +38,11 @@ fn render_qr(code: &str) {
     }
 }
 
-/// Jalankan bot sampai menerima signal shutdown.
-pub async fn run(config: Config) -> Result<()> {
-    let store = SqliteStore::new(&config.session_db)
-        .await
-        .context("gagal membuat SQLite store")?;
-
+async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Services>)> {
     let media = Arc::new(MediaCache::new());
-    let services_slot: Arc<OnceLock<Arc<Services>>> = Arc::new(OnceLock::new());
+    // Services memiliki Client. Referensi lemah memutus siklus lewat handler
+    // sehingga client lama bisa dilepas saat pairing ulang.
+    let services_slot: Arc<OnceLock<Weak<Services>>> = Arc::new(OnceLock::new());
 
     let slot_for_handler = services_slot.clone();
     let media_for_handler = media.clone();
@@ -56,9 +55,6 @@ pub async fn run(config: Config) -> Result<()> {
         })
         .on_connected(|_client| async {
             tracing::info!("Bot terhubung ✅");
-        })
-        .on_logged_out(|_info| async {
-            tracing::warn!("Bot logout — perlu pairing ulang.");
         })
         .on_event_for(
             &[
@@ -92,7 +88,7 @@ pub async fn run(config: Config) -> Result<()> {
                     is_group = ctx.info.source.is_group,
                     "pesan masuk (adapter)"
                 );
-                let Some(services) = slot.get().cloned() else {
+                let Some(services) = slot.get().and_then(Weak::upgrade) else {
                     tracing::warn!("services belum siap, pesan diabaikan");
                     return;
                 };
@@ -106,21 +102,108 @@ pub async fn run(config: Config) -> Result<()> {
     // Rakit messaging + services dari client yang sudah jadi.
     let client = bot.client();
     let messaging = crate::build_messaging(client, media.clone());
-    let services = Arc::new(crate::build_services(&config, messaging).await?);
+    let services = Arc::new(crate::build_services(config, messaging).await?);
     services_slot
-        .set(services)
+        .set(Arc::downgrade(&services))
         .map_err(|_| anyhow::anyhow!("services sudah di-set"))?;
 
-    let mut handle = bot.spawn();
-    tokio::select! {
-        _ = &mut handle => {
-            tracing::warn!("Bot loop berhenti.");
+    Ok((bot, services))
+}
+
+fn should_pair_again(event: Option<&Event>, start: SessionStart, paired: bool) -> bool {
+    let Some(Event::LoggedOut(info)) = event else {
+        tracing::warn!("Bot loop berhenti.");
+        return false;
+    };
+    if !matches!(
+        info.reason,
+        ConnectFailureReason::LoggedOut | ConnectFailureReason::UnknownLogout
+    ) {
+        tracing::warn!(reason = ?info.reason, "Logout tanpa pairing ulang otomatis.");
+        return false;
+    }
+    if start == SessionStart::PairAgain && !paired {
+        tracing::warn!("WhatsApp menolak sesi baru sebelum pairing selesai, bot berhenti.");
+        return false;
+    }
+    true
+}
+
+/// Jalankan bot sampai shutdown. Setelah logout, mulai sesi baru untuk meminta QR.
+pub async fn run(config: Config) -> Result<()> {
+    let mut shutdown = std::pin::pin!(whatsapp_rust::shutdown_signal());
+    let mut start = SessionStart::Resume;
+    loop {
+        let store = open_store(&config.session_db, start).await?;
+        let (bot, _services) = build_bot(&config, store).await?;
+        let client = bot.client();
+
+        // Event masuk ke kanal secara sinkron. Callback async on_logged_out
+        // bisa baru dijalankan setelah handle selesai.
+        let (handler, logout) = ChannelEventHandler::new();
+        let _subscription = client.subscribe(EventInterest::of(&[EventKind::LoggedOut]), handler);
+        let mut handle = bot.spawn();
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                tracing::info!("Menerima sinyal shutdown, menutup...");
+                handle.shutdown().await;
+                return Ok(());
+            }
+            _ = &mut handle => client.disconnect().await,
         }
-        _ = whatsapp_rust::shutdown_signal() => {
-            tracing::info!("Menerima sinyal shutdown, menutup...");
-            handle.shutdown().await;
+
+        let event = logout.try_recv().ok();
+        if !should_pair_again(event.as_deref(), start, client.pn().is_some()) {
+            return Ok(());
         }
+        tracing::warn!("Bot logout, meminta QR baru untuk pairing ulang...");
+        start = SessionStart::PairAgain;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::types::events::LoggedOut;
+
+    fn logout(code: i32, on_connect: bool) -> Event {
+        Event::LoggedOut(
+            LoggedOut::builder()
+                .on_connect(on_connect)
+                .reason(ConnectFailureReason::from(code))
+                .build(),
+        )
     }
 
-    Ok(())
+    #[test]
+    fn logout_requests_qr_but_rejected_fresh_session_does_not_loop() {
+        let rejected = logout(401, true);
+        assert!(should_pair_again(
+            Some(&rejected),
+            SessionStart::Resume,
+            true
+        ));
+        assert!(!should_pair_again(
+            Some(&rejected),
+            SessionStart::PairAgain,
+            false
+        ));
+        let unlinked = logout(401, false);
+        assert!(should_pair_again(
+            Some(&unlinked),
+            SessionStart::PairAgain,
+            true
+        ));
+    }
+
+    #[test]
+    fn stopped_loop_or_locked_account_keeps_session() {
+        assert!(!should_pair_again(None, SessionStart::Resume, true));
+        assert!(!should_pair_again(
+            Some(&logout(403, true)),
+            SessionStart::Resume,
+            true
+        ));
+    }
 }

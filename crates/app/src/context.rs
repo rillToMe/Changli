@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use changli_domain::{ChatId, ParticipantId};
+use changli_domain::{ChatId, ParticipantId, QuotedImage};
 
 use crate::cooldown::CooldownTracker;
 use crate::ports::{
@@ -28,6 +28,7 @@ pub struct AccessPolicy {
     /// (`…@lid`) maupun PN (`…@s.whatsapp.net`) — pencocokan dilakukan
     /// terhadap semua bentuk identitas pengirim, bukan hanya string mentah.
     pub admin_id: Option<String>,
+    /// Daftar ID grup dari `ALLOWED_GROUP`, dipisahkan dengan koma.
     pub allowed_group: Option<String>,
     /// Alias prefix yang dikenali, mis. `[".ai", ".changli", ".ch"]`.
     pub aliases: Vec<String>,
@@ -51,7 +52,12 @@ impl AccessPolicy {
     }
 
     pub fn is_allowed_group(&self, chat: &str) -> bool {
-        self.allowed_group.as_deref().is_some_and(|g| g == chat)
+        self.allowed_group.as_deref().is_some_and(|groups| {
+            groups
+                .split(',')
+                .map(str::trim)
+                .any(|id| !id.is_empty() && id == chat)
+        })
     }
 }
 
@@ -104,6 +110,7 @@ pub struct CommandContext {
     pub prompt: String,
     pub quoted_text: Option<String>,
     pub has_image: bool,
+    pub quoted_image: Option<QuotedImage>,
     pub is_admin: bool,
     pub is_group: bool,
 }
@@ -124,6 +131,31 @@ mod tests {
 
     fn aliases(items: &[&str]) -> Vec<ParticipantId> {
         items.iter().map(|s| ParticipantId::new(*s)).collect()
+    }
+
+    #[test]
+    fn allowed_groups_match_full_ids_in_comma_separated_list() {
+        let policy = AccessPolicy {
+            allowed_group: Some(" 123-456@g.us,789@g.us, , 101@g.us,789@g.us, ".into()),
+            ..Default::default()
+        };
+        for id in ["123-456@g.us", "789@g.us", "101@g.us"] {
+            assert!(policy.is_allowed_group(id), "{id}");
+        }
+        for id in ["456@g.us", "1789@g.us", "999@g.us", ""] {
+            assert!(!policy.is_allowed_group(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn single_group_still_works_and_empty_list_denies_all_groups() {
+        let mut policy = AccessPolicy::default();
+        assert!(!policy.is_allowed_group("123@g.us"));
+        policy.allowed_group = Some(" , , ".into());
+        assert!(!policy.is_allowed_group("123@g.us"));
+        policy.allowed_group = Some("123@g.us".into());
+        assert!(policy.is_allowed_group("123@g.us"));
+        assert!(!policy.is_allowed_group("456@g.us"));
     }
 
     #[test]

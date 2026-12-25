@@ -57,6 +57,7 @@ impl MediaCache {
         };
 
         let image = source
+            .get_base_message()
             .image_message
             .as_option()
             .ok_or_else(|| anyhow::anyhow!("pesan tidak mengandung gambar"))?;
@@ -69,14 +70,21 @@ impl MediaCache {
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
-    /// Ekstrak quoted message (gambar/teks) dari pesan masuk.
-    pub fn extract_quoted(message: &wa::Message) -> Option<Arc<wa::Message>> {
+    /// Mention dan kutipan diambil dari konteks pesan utama yang sama.
+    pub(super) fn context_info(message: &wa::Message) -> Option<&wa::ContextInfo> {
+        let message = message.get_base_message();
         message
             .extended_text_message
             .as_option()
             .and_then(|ext| ext.context_info.as_option())
+            .or_else(|| message.image_message.as_option()?.context_info.as_option())
+    }
+
+    /// Ekstrak quoted message (gambar/teks) dari pesan masuk.
+    pub fn extract_quoted(message: &wa::Message) -> Option<Arc<wa::Message>> {
+        Self::context_info(message)
             .and_then(|ctx| ctx.quoted_message.as_option())
-            .map(|q| Arc::new(q.clone()))
+            .map(|q| Arc::new(q.get_base_message().clone()))
     }
 }
 
@@ -94,9 +102,7 @@ pub fn has_image(message: &wa::Message, quoted: Option<&wa::Message>) -> bool {
     if message.image_message.as_option().is_some() {
         return true;
     }
-    quoted
-        .and_then(|q| q.image_message.as_option())
-        .is_some()
+    quoted.and_then(|q| q.image_message.as_option()).is_some()
 }
 
 // Re-export agar modul lain tidak perlu mengimpor dua kali.

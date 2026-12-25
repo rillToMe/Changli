@@ -1,16 +1,30 @@
 # Rust build artifacts
 /target
 
-# Secrets & runtime state
+# Konfigurasi lokal dan rahasia
 .env
+.env.*
+!.env.example
+
+# Sesi WhatsApp dan file pendamping SQLite
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 
 # Data & logs (kompatibel dengan repo Node lama)
 data/
 logs/
+*.log
+*.log.*
 
 # OS
 .DS_Store

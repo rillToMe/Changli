@@ -8,6 +8,8 @@ use crate::chat::{ChatId, ParticipantId};
 pub struct MessageContent {
     pub text: Option<String>,
     pub caption: Option<String>,
+    /// Mention akun bot atau sapaan @nama di awal chat pribadi.
+    pub mentions_bot: bool,
     pub has_image: bool,
     pub quoted_text: Option<String>,
     pub quoted_image: Option<QuotedImage>,

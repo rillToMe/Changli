@@ -2,7 +2,7 @@
 //!
 //! Alur (menggantikan `handler.js`):
 //! 1. Abaikan pesan `from_me` / tanpa teks.
-//! 2. Cocokkan alias prefix.
+//! 2. Cocokkan alias prefix atau mention bot di chat pribadi maupun grup.
 //! 3. Route → command + args atau prompt AI.
 //! 4. Jalankan pipeline middleware.
 
@@ -13,26 +13,25 @@ use crate::context::{CommandContext, Services};
 use crate::middleware;
 use crate::router;
 
-/// Proses satu pesan masuk. `services` berisi seluruh port yang dibutuhkan.
-pub async fn process_message(message: &IncomingMessage, services: &Services) -> anyhow::Result<()> {
+fn route_incoming(message: &IncomingMessage, aliases: &[String]) -> Option<router::Routed> {
     if message.from_me {
         tracing::info!(id = %message.id, "diabaikan: pesan from_me (dikirim dari akun sendiri)");
-        return Ok(());
+        return None;
     }
 
     let Some(text) = message.content.effective_text() else {
         tracing::info!(id = %message.id, "diabaikan: tidak ada teks efektif");
-        return Ok(());
+        return None;
     };
 
-    let known = |name: &str| commands::find(name).is_some();
-    let Some(routed) = router::route(text, &services.access.aliases, known) else {
-        tracing::info!(
-            id = %message.id,
-            text = %text,
-            aliases = ?services.access.aliases,
-            "diabaikan: tidak cocok alias prefix"
-        );
+    router::route_message(text, message.content.mentions_bot, aliases, |name| {
+        commands::find(name).is_some()
+    })
+}
+
+/// Proses satu pesan masuk. Akses chat pribadi dan grup diperiksa oleh middleware.
+pub async fn process_message(message: &IncomingMessage, services: &Services) -> anyhow::Result<()> {
+    let Some(routed) = route_incoming(message, &services.access.aliases) else {
         return Ok(());
     };
 
@@ -53,6 +52,7 @@ pub async fn process_message(message: &IncomingMessage, services: &Services) -> 
         prompt: routed.prompt,
         quoted_text: message.content.quoted_text.clone(),
         has_image: message.content.has_image,
+        quoted_image: message.content.quoted_image.clone(),
         is_admin: services
             .access
             .is_admin(message.sender.as_str(), &message.sender_aliases),
@@ -62,9 +62,44 @@ pub async fn process_message(message: &IncomingMessage, services: &Services) -> 
     tracing::info!(
         chat = %ctx.chat,
         sender = %ctx.sender,
+        mentions_bot = message.content.mentions_bot,
         command = ?ctx.command_name,
         "processing message"
     );
 
     middleware::run(&ctx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use changli_domain::{ChatId, MessageContent, ParticipantId};
+
+    #[test]
+    fn private_mention_routes_like_ai_prefix_but_ignores_own_messages() {
+        let aliases = [".ai".to_owned()];
+        let mut message = IncomingMessage {
+            id: "dm".into(),
+            chat: ChatId::new("123@lid"),
+            sender: ParticipantId::new("123@lid"),
+            sender_aliases: vec![],
+            from_me: false,
+            content: MessageContent {
+                text: Some("halo".into()),
+                mentions_bot: true,
+                ..Default::default()
+            },
+        };
+        let mention = route_incoming(&message, &aliases).unwrap();
+        assert_eq!(mention.prompt, "halo");
+        assert_eq!(mention.command_name, None);
+
+        message.from_me = true;
+        assert!(route_incoming(&message, &aliases).is_none());
+        message.from_me = false;
+        message.content.mentions_bot = false;
+        assert!(route_incoming(&message, &aliases).is_none());
+        message.content.text = Some(".ai halo".into());
+        assert_eq!(route_incoming(&message, &aliases), Some(mention));
+    }
 }

@@ -22,6 +22,7 @@ reqwest.workspace = true
 base64.workspace = true
 regex.workspace = true
 dashmap.workspace = true
+diesel.workspace = true
 qrcode.workspace = true
 dotenvy.workspace = true
 whatsapp-rust.workspace = true

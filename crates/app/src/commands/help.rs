@@ -46,7 +46,10 @@ impl Command for HelpCommand {
         } else {
             "Tandai akun bot atau awali pertanyaan dengan @nama, misalnya @Changli halo."
         };
-        let help = format!("📖 Available Commands:\n\n{list}\n\n💬 Mau tanya AI? {tip}");
+        let help = format!(
+            "📖 Available Commands:\n\n{list}\n\n💬 Mau tanya AI? {tip}\n\n\
+             Untuk lanjut ngobrol, pilih *Balas* pada pesan Changli dan tulis pertanyaanmu tanpa @ atau {prefix}."
+        );
         ctx.services.messaging.send_text(&ctx.chat, &help).await?;
         Ok(())
     }

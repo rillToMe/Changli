@@ -27,6 +27,21 @@ pub(super) async fn open_store(path: &str, start: SessionStart) -> Result<Sqlite
         .run(move |conn| {
             let db_error = |e| StoreError::Database(Box::new(e));
             sql_query(
+                "CREATE TABLE IF NOT EXISTS changli_inbox (
+                    device_id INTEGER NOT NULL,
+                    chat TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    seen_at INTEGER NOT NULL,
+                    PRIMARY KEY (device_id, chat, sender, message_id)
+                )",
+            )
+            .execute(conn)
+            .map_err(db_error)?;
+            sql_query("CREATE INDEX IF NOT EXISTS changli_inbox_age ON changli_inbox(seen_at)")
+                .execute(conn)
+                .map_err(db_error)?;
+            sql_query(
                 "CREATE TABLE IF NOT EXISTS changli_session (
                     slot INTEGER PRIMARY KEY CHECK (slot = 1),
                     device_id INTEGER NOT NULL CHECK (device_id BETWEEN 1 AND 2147483647)

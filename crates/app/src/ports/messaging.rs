@@ -9,6 +9,23 @@ pub struct SentMessage {
     pub id: String,
 }
 
+/// Selama guard ini hidup, bot sedang menyiapkan satu balasan.
+/// Drop juga menghentikan indikator saat permintaan gagal atau dibatalkan.
+#[must_use = "Simpan guard sampai balasan terkirim"]
+pub struct TypingGuard(Box<dyn Fn() + Send>);
+
+impl TypingGuard {
+    pub fn new(stop: impl Fn() + Send + 'static) -> Self {
+        Self(Box::new(stop))
+    }
+}
+
+impl Drop for TypingGuard {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// Attachment gambar yang perlu di-download dari pesan.
 #[derive(Debug, Clone)]
 pub struct ImageRef {
@@ -26,9 +43,20 @@ pub enum MediaHandle {
     Quoted { message_id: String },
 }
 
-/// Kontrak pengiriman pesan ke WhatsApp.
+/// Kontrak penerimaan dan pengiriman pesan.
 #[async_trait]
 pub trait MessagingPort: Send + Sync {
+    /// Klaim ID sebelum memproses pesan. Teks opsional untuk mendeteksi
+    /// pengiriman ulang pertanyaan yang sama pada kutipan yang sama.
+    async fn claim_incoming(
+        &self,
+        chat: &ChatId,
+        sender: &ParticipantId,
+        message_id: &str,
+        text: Option<&str>,
+        quoted_message_id: Option<&str>,
+    ) -> anyhow::Result<bool>;
+
     async fn send_text(&self, chat: &ChatId, text: &str) -> anyhow::Result<SentMessage>;
 
     /// Balas dengan mengutip pesan tertentu.
@@ -47,8 +75,8 @@ pub trait MessagingPort: Send + Sync {
         mention: &ParticipantId,
     ) -> anyhow::Result<SentMessage>;
 
-    /// Set status presence (mis. "composing").
-    async fn send_presence(&self, chat: &ChatId, presence: &str) -> anyhow::Result<()>;
+    /// Indikator mengetik bersifat opsional dan tidak boleh menghambat balasan.
+    fn start_typing(&self, chat: &ChatId) -> TypingGuard;
 
     /// Download media gambar sebagai base64.
     async fn download_image_base64(&self, handle: &MediaHandle) -> anyhow::Result<String>;

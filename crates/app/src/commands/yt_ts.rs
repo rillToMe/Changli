@@ -53,6 +53,7 @@ impl Command for YtTsCommand {
             .send_text(&ctx.chat, "⏳ Mengambil transcript, tunggu sebentar...")
             .await?;
 
+        let _typing = ctx.services.messaging.start_typing(&ctx.chat);
         let transcript = match ctx.services.transcript.fetch(&video_id).await {
             Ok(t) => t,
             Err(err) => {

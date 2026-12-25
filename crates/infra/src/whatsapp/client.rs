@@ -48,7 +48,7 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
     let media_for_handler = media.clone();
 
     let bot = Bot::builder()
-        .with_backend(store)
+        .with_backend(store.clone())
         .on_qr_code(|code, timeout| async move {
             tracing::info!("QR code diterima (valid {}s)", timeout.as_secs());
             render_qr(&code);
@@ -67,6 +67,13 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
             },
         )
         .on_event(|event, _client| async move {
+            if let Event::UndecryptableMessage(failure) = event.as_ref() {
+                tracing::warn!(
+                    id = %failure.info.id,
+                    offline = failure.info.is_offline,
+                    "pesan WhatsApp belum bisa dibaca"
+                );
+            }
             // Diagnostik: log SEMUA event (kecuali pesan, yang sudah punya log
             // sendiri) supaya terlihat apa yang sebenarnya dipancarkan bus.
             let kind = event.kind();
@@ -86,6 +93,8 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
                     sender = %ctx.info.source.sender,
                     from_me = ctx.info.source.is_from_me,
                     is_group = ctx.info.source.is_group,
+                    offline = ctx.info.is_offline,
+                    sent_at = %ctx.info.timestamp,
                     "pesan masuk (adapter)"
                 );
                 let Some(services) = slot.get().and_then(Weak::upgrade) else {
@@ -101,7 +110,7 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
 
     // Rakit messaging + services dari client yang sudah jadi.
     let client = bot.client();
-    let messaging = crate::build_messaging(client, media.clone());
+    let messaging = crate::build_messaging(client, media.clone(), store);
     let services = Arc::new(crate::build_services(config, messaging).await?);
     services_slot
         .set(Arc::downgrade(&services))

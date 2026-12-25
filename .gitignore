@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target
+/target-linux/
 
 # Konfigurasi lokal dan rahasia
 .env

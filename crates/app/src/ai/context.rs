@@ -5,7 +5,7 @@
 
 use changli_domain::{ChatMessage, MemoryEntry, Role, UserMemory};
 
-use crate::ai::prompt::SYSTEM_PROMPT;
+use crate::ai::prompt::{SYSTEM_PROMPT, WHATSAPP_FORMAT};
 
 /// Batas memory yang diambil (sama dengan `MAX_MEMORY` di Node).
 pub const MAX_MEMORY: usize = 8;
@@ -40,7 +40,7 @@ fn role_of(role: Role) -> changli_domain::ChatRole {
 /// Urutan: system prompt (+ waktu) → ringkasan (opsional) → history → prompt baru.
 pub fn build_context(memory: &UserMemory, prompt: &str, now: i64, now_human: &str) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system(format!(
-        "{SYSTEM_PROMPT}\n\nWaktu sekarang: {now_human}\n\n\
+        "{SYSTEM_PROMPT}\n\n{WHATSAPP_FORMAT}\n\nWaktu sekarang: {now_human}\n\n\
          Ingat: jawab pertanyaan fakta secara langsung dan benar. \
          Persona hanya soal gaya bicara, bukan isi jawaban."
     ))];

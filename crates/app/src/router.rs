@@ -1,4 +1,4 @@
-//! Router: prefix untuk command atau AI, mention langsung untuk AI.
+//! Router: prefix untuk command atau AI, mention dan balasan ke bot untuk AI.
 //!
 //! Menggantikan bagian parsing di `handler.js`.
 
@@ -31,14 +31,14 @@ pub fn route(
 /// Hanya prefix eksplisit yang boleh menjalankan command seperti `clear`.
 pub fn route_message(
     text: &str,
-    mentions_bot: bool,
+    addressed_to_bot: bool,
     aliases: &[String],
     known_command: impl Fn(&str) -> bool,
 ) -> Option<Routed> {
     let alias = match_alias(text, aliases);
     let prompt = match alias {
         Some(prefix) => text.get(prefix.len()..)?,
-        None if mentions_bot => text,
+        None if addressed_to_bot => text,
         None => return None,
     }
     .trim()

@@ -2,7 +2,7 @@
 //!
 //! Alur (menggantikan `handler.js`):
 //! 1. Abaikan pesan `from_me` / tanpa teks.
-//! 2. Cocokkan alias prefix atau mention bot di chat pribadi maupun grup.
+//! 2. Cocokkan prefix, mention, atau balasan ke bot di chat pribadi maupun grup.
 //! 3. Route → command + args atau prompt AI.
 //! 4. Jalankan pipeline middleware.
 
@@ -24,7 +24,8 @@ fn route_incoming(message: &IncomingMessage, aliases: &[String]) -> Option<route
         return None;
     };
 
-    router::route_message(text, message.content.mentions_bot, aliases, |name| {
+    let addressed_to_bot = message.content.mentions_bot || message.content.replies_to_bot;
+    router::route_message(text, addressed_to_bot, aliases, |name| {
         commands::find(name).is_some()
     })
 }
@@ -50,6 +51,7 @@ pub async fn process_message(message: &IncomingMessage, services: &Services) -> 
         command_name: routed.command_name,
         args: routed.args,
         prompt: routed.prompt,
+        quoted_message_id: message.content.quoted_message_id.clone(),
         quoted_text: message.content.quoted_text.clone(),
         has_image: message.content.has_image,
         quoted_image: message.content.quoted_image.clone(),
@@ -60,9 +62,11 @@ pub async fn process_message(message: &IncomingMessage, services: &Services) -> 
     };
 
     tracing::info!(
+        id = %ctx.message_id,
         chat = %ctx.chat,
         sender = %ctx.sender,
         mentions_bot = message.content.mentions_bot,
+        replies_to_bot = message.content.replies_to_bot,
         command = ?ctx.command_name,
         "processing message"
     );
@@ -74,6 +78,38 @@ pub async fn process_message(message: &IncomingMessage, services: &Services) -> 
 mod tests {
     use super::*;
     use changli_domain::{ChatId, MessageContent, ParticipantId};
+
+    #[test]
+    fn reply_routes_to_ai_but_only_a_prefix_executes_commands() {
+        let aliases = [".ai".to_owned()];
+        let mut message = IncomingMessage {
+            id: "reply".into(),
+            chat: ChatId::new("123@g.us"),
+            sender: ParticipantId::new("456@lid"),
+            sender_aliases: vec![],
+            from_me: false,
+            content: MessageContent {
+                text: Some("clear".into()),
+                quoted_text: Some("Pesan sebelumnya".into()),
+                ..Default::default()
+            },
+        };
+        assert!(route_incoming(&message, &aliases).is_none());
+        message.content.replies_to_bot = true;
+        let routed = route_incoming(&message, &aliases).unwrap();
+        assert_eq!(routed.prompt, "clear");
+        assert_eq!(routed.command_name, None);
+        message.content.mentions_bot = true;
+        assert_eq!(route_incoming(&message, &aliases), Some(routed));
+        message.content.text = Some(".ai clear".into());
+        let command = route_incoming(&message, &aliases).unwrap();
+        assert_eq!(command.command_name.as_deref(), Some("clear"));
+        message.content.text = Some("   ".into());
+        assert!(route_incoming(&message, &aliases).is_none());
+        message.content.text = Some("halo".into());
+        message.from_me = true;
+        assert!(route_incoming(&message, &aliases).is_none());
+    }
 
     #[test]
     fn private_mention_routes_like_ai_prefix_but_ignores_own_messages() {

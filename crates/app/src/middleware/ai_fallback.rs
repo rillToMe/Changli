@@ -9,7 +9,8 @@ use changli_domain::{ChatMessage, MemoryEntry, Role, TokenUsage, VisionRequest};
 
 use super::traits::{Flow, Middleware};
 use crate::ai::context::build_context;
-use crate::ai::prompt::COMPRESS_PROMPT;
+use crate::ai::format::format_reply;
+use crate::ai::prompt::{COMPRESS_PROMPT, WHATSAPP_FORMAT};
 use crate::context::CommandContext;
 use crate::ports::messaging::MediaHandle;
 
@@ -32,6 +33,20 @@ impl Middleware for AiFallbackMiddleware {
             return Ok(Flow::Continue);
         }
 
+        // Tanpa ID kutipan, dua balasan dengan teks sama bisa berbeda konteks.
+        let quoted_id = ctx.quoted_message_id.as_deref();
+        let text = (!ctx.has_image && (ctx.quoted_text.is_none() || quoted_id.is_some()))
+            .then_some(ctx.prompt.as_str());
+        if !ctx
+            .services
+            .messaging
+            .claim_incoming(&ctx.chat, &ctx.sender, &ctx.message_id, text, quoted_id)
+            .await?
+        {
+            tracing::info!(id = %ctx.message_id, "permintaan AI duplikat diabaikan");
+            return Ok(Flow::Stop);
+        }
+
         if ctx.has_image {
             self.handle_image(ctx).await?;
         } else {
@@ -42,14 +57,28 @@ impl Middleware for AiFallbackMiddleware {
 }
 
 impl AiFallbackMiddleware {
+    fn prompt_with_quote(ctx: &CommandContext) -> String {
+        match &ctx.quoted_text {
+            Some(quoted) => format!("[Pesan yang di-reply: \"{quoted}\"]\n\n{}", ctx.prompt),
+            None => ctx.prompt.clone(),
+        }
+    }
+
+    async fn send_reply(ctx: &CommandContext, text: &str) -> anyhow::Result<String> {
+        let reply = format_reply(text);
+        let sent = ctx.services.messaging.send_text(&ctx.chat, &reply).await?;
+        tracing::info!(id = %ctx.message_id, reply_id = %sent.id, "balasan AI terkirim");
+        Ok(reply)
+    }
+
     async fn handle_image(&self, ctx: &CommandContext) -> anyhow::Result<()> {
         let svc = &ctx.services;
 
-        svc.messaging.send_presence(&ctx.chat, "composing").await?;
         svc.messaging
             .send_text(&ctx.chat, "Sedang menganalisis gambar… ⏳")
             .await?;
 
+        let typing = svc.messaging.start_typing(&ctx.chat);
         let message_id = ctx.message_id.clone();
         let (handle, mime_type) = match &ctx.quoted_image {
             Some(image) => (MediaHandle::Quoted { message_id }, image.mimetype.clone()),
@@ -58,18 +87,19 @@ impl AiFallbackMiddleware {
         let base64 = svc.messaging.download_image_base64(&handle).await?;
 
         let request = VisionRequest {
-            prompt: ctx.prompt.clone(),
+            prompt: format!("{}\n\n{WHATSAPP_FORMAT}", Self::prompt_with_quote(ctx)),
             base64_image: base64,
             mime_type,
         };
 
         match svc.vision.analyze_image(&request).await {
             Ok(result) => {
-                svc.messaging.send_text(&ctx.chat, &result.text).await?;
+                let reply = Self::send_reply(ctx, &result.text).await?;
+                drop(typing);
                 self.record(
                     ctx,
                     &format!("[Kirim gambar] {}", ctx.prompt),
-                    &result.text,
+                    &reply,
                     result.usage,
                 )
                 .await?;
@@ -89,11 +119,9 @@ impl AiFallbackMiddleware {
 
     async fn handle_text(&self, ctx: &CommandContext) -> anyhow::Result<()> {
         let svc = &ctx.services;
+        let typing = svc.messaging.start_typing(&ctx.chat);
 
-        let full_prompt = match &ctx.quoted_text {
-            Some(quoted) => format!("[Pesan yang di-reply: \"{quoted}\"]\n\n{}", ctx.prompt),
-            None => ctx.prompt.clone(),
-        };
+        let full_prompt = Self::prompt_with_quote(ctx);
 
         let mut memory = svc.memory.load(&ctx.sender).await?;
         let now = svc.clock.now_millis();
@@ -113,7 +141,8 @@ impl AiFallbackMiddleware {
             }
         };
 
-        svc.messaging.send_text(&ctx.chat, &result.text).await?;
+        let reply = Self::send_reply(ctx, &result.text).await?;
+        drop(typing);
 
         // Update memory: prompt user + balasan assistant.
         memory.messages.push(MemoryEntry {
@@ -123,7 +152,7 @@ impl AiFallbackMiddleware {
         });
         memory.messages.push(MemoryEntry {
             role: Role::Assistant,
-            content: result.text.clone(),
+            content: reply,
             time: now,
         });
 

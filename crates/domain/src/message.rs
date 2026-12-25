@@ -10,7 +10,10 @@ pub struct MessageContent {
     pub caption: Option<String>,
     /// Mention akun bot atau sapaan @nama di awal chat pribadi.
     pub mentions_bot: bool,
+    /// Pengguna membalas pesan akun bot di percakapan ini.
+    pub replies_to_bot: bool,
     pub has_image: bool,
+    pub quoted_message_id: Option<String>,
     pub quoted_text: Option<String>,
     pub quoted_image: Option<QuotedImage>,
 }

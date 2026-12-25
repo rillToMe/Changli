@@ -3,23 +3,38 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use changli_app::ports::messaging::{MediaHandle, MessagingPort, SentMessage};
+use changli_app::ports::messaging::{MediaHandle, MessagingPort, SentMessage, TypingGuard};
 use changli_domain::{ChatId, ParticipantId};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
 
+use crate::whatsapp::inbox::Inbox;
 use crate::whatsapp::jid_util;
 use crate::whatsapp::media::MediaCache;
+use crate::whatsapp::typing::TypingIndicators;
 
 pub struct WhatsappMessaging {
     client: Arc<Client>,
     media: Arc<MediaCache>,
     http: reqwest::Client,
+    inbox: Inbox,
+    typing: TypingIndicators,
 }
 
 impl WhatsappMessaging {
-    pub fn new(client: Arc<Client>, media: Arc<MediaCache>, http: reqwest::Client) -> Self {
-        Self { client, media, http }
+    pub fn new(
+        client: Arc<Client>,
+        media: Arc<MediaCache>,
+        http: reqwest::Client,
+        store: SqliteStore,
+    ) -> Self {
+        Self {
+            client,
+            media,
+            http,
+            inbox: Inbox::new(store),
+            typing: TypingIndicators::default(),
+        }
     }
 }
 
@@ -33,6 +48,21 @@ fn quoted_message(message_id: &str, sender: Option<&str>) -> wa::ContextInfo {
 
 #[async_trait]
 impl MessagingPort for WhatsappMessaging {
+    async fn claim_incoming(
+        &self,
+        chat: &ChatId,
+        sender: &ParticipantId,
+        message_id: &str,
+        text: Option<&str>,
+        quoted_message_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let chat = jid_util::to_jid(chat)?.to_non_ad_string();
+        let sender = jid_util::to_participant_jid(sender)?.to_non_ad_string();
+        self.inbox
+            .claim(chat, sender, message_id, text, quoted_message_id)
+            .await
+    }
+
     async fn send_text(&self, chat: &ChatId, text: &str) -> anyhow::Result<SentMessage> {
         let jid = jid_util::to_jid(chat)?;
         let result = self
@@ -80,16 +110,15 @@ impl MessagingPort for WhatsappMessaging {
         Ok(SentMessage { id: result.message_id })
     }
 
-    async fn send_presence(&self, chat: &ChatId, _presence: &str) -> anyhow::Result<()> {
-        let jid = jid_util::to_jid(chat)?;
-        // whatsapp-rust menyediakan chatstate (composing/paused) sebagai
-        // padanan `sendPresenceUpdate("composing")` Baileys.
-        self.client
-            .chatstate()
-            .send_composing(&jid)
-            .await
-            .map_err(|e| anyhow::anyhow!("gagal kirim presence: {e}"))?;
-        Ok(())
+    fn start_typing(&self, chat: &ChatId) -> TypingGuard {
+        let Ok(jid) = jid_util::to_jid(chat) else {
+            return TypingGuard::new(|| {});
+        };
+        let client = self.client.clone();
+        self.typing.start(jid.into_non_ad(), move |to, state| {
+            let client = client.clone();
+            async move { client.chatstate().send(&to, state).await }
+        })
     }
 
     async fn download_image_base64(&self, handle: &MediaHandle) -> anyhow::Result<String> {

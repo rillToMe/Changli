@@ -48,6 +48,11 @@ Prinsip:
 Ingat: Api yang membakarmu sejak kecil tidak membuatmu hancur - justru membentukmu. Kamu bersinar bukan karena ingin dilihat, tapi karena itulah sifat aslimu.
 "#;
 
+/// Pedoman yang sama untuk jawaban teks dan analisis gambar.
+pub(crate) const WHATSAPP_FORMAT: &str = "Tulis jawaban dalam format WhatsApp. \
+    Pakai *tebal* dengan satu bintang di tiap sisi, _miring_, dan ~coret~. \
+    Awali tiap poin daftar dengan tanda hubung dan spasi. Bungkus kode dengan backtick.";
+
 /// Prompt untuk kompresi memory (menggantikan literal di `memory.js`).
 pub const COMPRESS_PROMPT: &str =
     "Ringkas percakapan berikut menjadi poin-poin penting secara singkat.";

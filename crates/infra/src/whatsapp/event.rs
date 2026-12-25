@@ -7,6 +7,7 @@ use changli_app::Services;
 use changli_domain::{IncomingMessage, MessageContent, QuotedImage};
 use regex::{Captures, Regex};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::whatsapp::jid_util;
 use crate::whatsapp::media::{self, MediaCache};
@@ -85,21 +86,39 @@ fn after_leading_tag<'a>(text: &'a str, own: &[Option<&Jid>; 2]) -> Option<&'a s
 fn read_content(
     message: &wa::Message,
     own: [Option<&Jid>; 2],
-    is_private: bool,
+    chat: &Jid,
 ) -> (MessageContent, Option<Arc<wa::Message>>) {
     let message = message.get_base_message();
     let image = message.image_message.as_option();
     let context = MediaCache::context_info(message);
+    let is_private = chat.is_pn() || chat.is_lid();
+
+    // Identitas akun tetap sama meski nama kontak dan perangkat berbeda.
+    let is_bot = |raw: &str| {
+        raw.parse::<Jid>()
+            .is_ok_and(|jid| own.iter().flatten().any(|id| jid.is_same_chat_as(id)))
+    };
 
     // Hanya periksa mention pada pesan ini, jangan ikuti isi pesan kutipan.
-    // is_same_chat_as mengabaikan nomor perangkat, tetapi tetap membedakan PN dan LID.
     let tags = context.map_or(&[][..], |info| info.mentioned_jid.as_slice());
-    let mentions_bot = tags
-        .iter()
-        .filter_map(|raw| raw.parse::<Jid>().ok())
-        .any(|jid| own.iter().flatten().any(|id| jid.is_same_chat_as(id)));
+    let mentions_bot = tags.iter().any(|raw| is_bot(raw));
 
     let quoted = MediaCache::extract_quoted(message);
+    let quoted_message_id = context
+        .and_then(|info| info.stanza_id.as_deref())
+        .filter(|id| !id.trim().is_empty());
+    // participant menunjuk penulis pesan asli. remote_jid biasanya kosong
+    // kecuali untuk kutipan lintas chat, termasuk balasan ke status.
+    let replies_to_bot = (is_private || chat.is_group())
+        && (quoted.is_some() || quoted_message_id.is_some())
+        && context.is_some_and(|info| {
+            info.participant.as_deref().is_some_and(is_bot)
+                && info.remote_jid.as_deref().is_none_or(|remote| {
+                    remote
+                        .parse::<Jid>()
+                        .is_ok_and(|jid| jid.is_same_chat_as(chat))
+                })
+        });
     let has_image = media::has_image(message, quoted.as_deref());
     // Prioritaskan foto yang dikirim langsung jika pesan juga membalas foto lain.
     let quoted_image = quoted
@@ -112,7 +131,9 @@ fn read_content(
         text: message.text_content().map(str::to_owned),
         caption: image.and_then(|img| img.caption.clone()),
         mentions_bot,
+        replies_to_bot,
         has_image,
+        quoted_message_id: quoted_message_id.map(str::to_owned),
         quoted_text: quoted
             .as_ref()
             .and_then(|msg| msg.text_content())
@@ -143,7 +164,7 @@ pub async fn to_incoming(ctx: &MessageContext, media: &MediaCache) -> IncomingMe
     let (content, quoted) = read_content(
         &ctx.message,
         [ctx.client.pn().as_ref(), ctx.client.lid().as_ref()],
-        chat.is_pn() || chat.is_lid(),
+        chat,
     );
 
     // Simpan pesan agar adapter bisa mengunduh media nanti.
@@ -185,7 +206,94 @@ mod tests {
     fn read_for_chat(message: &wa::Message, is_private: bool) -> MessageContent {
         let pn = "15550100001:3@s.whatsapp.net".parse().unwrap();
         let lid = "100000000000001:4@lid".parse().unwrap();
-        read_content(message, [Some(&pn), Some(&lid)], is_private).0
+        let chat = if is_private { "123@lid" } else { "100@g.us" }
+            .parse()
+            .unwrap();
+        read_content(message, [Some(&pn), Some(&lid)], &chat).0
+    }
+
+    fn quote(author: &str) -> wa::ContextInfo {
+        wa::ContextInfo {
+            participant: Some(author.into()),
+            stanza_id: Some("previous".into()),
+            quoted_message: MessageField::some(wa::Message::text("Contoh kode sudah benar.")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reply_to_bot_preserves_prompt_and_quote_without_a_mention() {
+        for author in ["15550100001@s.whatsapp.net", "100000000000001:75@lid"] {
+            let reply = wa::Message::text_with_context("halo", quote(author));
+            for private in [false, true] {
+                let body = read_for_chat(&reply, private);
+                assert!(body.replies_to_bot);
+                assert!(!body.mentions_bot);
+                assert_eq!(body.effective_text(), Some("halo"));
+                assert_eq!(body.quoted_message_id.as_deref(), Some("previous"));
+                assert_eq!(
+                    body.quoted_text.as_deref(),
+                    Some("Contoh kode sudah benar.")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reply_requires_a_quote_from_the_bot_in_this_chat() {
+        let bot = "100000000000001@lid";
+        for info in [
+            quote("999@lid"),
+            quote("15550100001@lid"),
+            quote("invalid"),
+            wa::ContextInfo {
+                participant: None,
+                ..quote(bot)
+            },
+            wa::ContextInfo {
+                participant: Some(bot.into()),
+                ..Default::default()
+            },
+            wa::ContextInfo {
+                remote_jid: Some("101@g.us".into()),
+                ..quote(bot)
+            },
+            wa::ContextInfo {
+                remote_jid: Some("status@broadcast".into()),
+                ..quote(bot)
+            },
+        ] {
+            let msg = wa::Message::text_with_context("halo", info);
+            for private in [false, true] {
+                let body = read_for_chat(&msg, private);
+                assert!(!body.replies_to_bot && !body.mentions_bot);
+            }
+        }
+        let same_chat = wa::ContextInfo {
+            remote_jid: Some("100@g.us".into()),
+            quoted_message: Default::default(),
+            ..quote(bot)
+        };
+        assert!(content(&wa::Message::text_with_context("lanjut", same_chat)).replies_to_bot);
+    }
+
+    #[test]
+    fn image_caption_can_answer_a_bot_message() {
+        let msg = wa::Message {
+            image_message: MessageField::some(wa::message::ImageMessage {
+                caption: Some("Kalau ini?".into()),
+                context_info: MessageField::some(quote("100000000000001@lid")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = content(&msg);
+        assert!(body.replies_to_bot && body.has_image);
+        assert_eq!(body.effective_text(), Some("Kalau ini?"));
+        assert_eq!(
+            body.quoted_text.as_deref(),
+            Some("Contoh kode sudah benar.")
+        );
     }
 
     #[test]
@@ -266,6 +374,7 @@ mod tests {
         );
         let body = content(&reply);
         assert!(!body.mentions_bot);
+        assert!(!body.replies_to_bot);
         assert_eq!(body.quoted_text.as_deref(), Some("@15550100001 halo"));
     }
 

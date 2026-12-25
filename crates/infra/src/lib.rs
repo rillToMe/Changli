@@ -112,6 +112,12 @@ pub async fn build_services(config: &Config, whatsapp: Arc<dyn changli_app::port
 pub fn build_messaging(
     client: Arc<whatsapp_rust::prelude::Client>,
     media: Arc<MediaCache>,
+    store: whatsapp_rust::prelude::SqliteStore,
 ) -> Arc<dyn changli_app::ports::messaging::MessagingPort> {
-    Arc::new(WhatsappMessaging::new(client, media, build_http_client()))
+    Arc::new(WhatsappMessaging::new(
+        client,
+        media,
+        build_http_client(),
+        store,
+    ))
 }

@@ -108,6 +108,7 @@ pub struct CommandContext {
     pub command_name: Option<String>,
     pub args: Vec<String>,
     pub prompt: String,
+    pub quoted_message_id: Option<String>,
     pub quoted_text: Option<String>,
     pub has_image: bool,
     pub quoted_image: Option<QuotedImage>,

@@ -7,7 +7,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use changli_app::ai::group::GroupContext;
 use changli_app::ports::{
-    ai::{ChatProvider, VisionProvider},
+    ai::{ChatProvider, VisionProvider, WebCall, WebDecision},
     clock::Clock,
     messaging::{IncomingMessagePort, MessagingPort, SentMessage, TypingGuard},
     repositories::{MemoryRepository, UsageRepository},
@@ -490,6 +490,222 @@ fn search_fixture() -> (Services, Arc<Bot>, Arc<Search>) {
     (services, bot, search)
 }
 
+fn tool_fixture(decision: WebDecision) -> (Services, Arc<Bot>, Arc<Search>) {
+    let (mut services, bot, search) = search_fixture();
+    services.auto_search = true;
+    *bot.next_decision.lock().unwrap() = Some(decision);
+    (services, bot, search)
+}
+
+fn lookup(query: &str) -> WebDecision {
+    WebDecision::Search {
+        call: WebCall {
+            id: "call-1".into(),
+            query: query.into(),
+        },
+        usage: TokenUsage {
+            prompt_tokens: 5,
+            completion_tokens: 2,
+            total_tokens: 7,
+        },
+    }
+}
+
+#[tokio::test]
+async fn model_can_search_a_natural_reply_once_and_bill_both_completions() -> Result<()> {
+    let (services, bot, search) = tool_fixture(lookup("Rust Foundation"));
+    let prompt = "Siapa ketua Rust Foundation?";
+    let mut ask = message("a", GROUP, "111@lid", "Budi", prompt);
+    ask.content.replies_to_bot = true;
+    ask.content.quoted_text = Some("Catatan rapat internal".into());
+    process_message(&ask, &services, bot.clone()).await?;
+    *bot.elapsed_ms.lock().unwrap() = 10_000;
+    process_message(&ask, &services, bot.clone()).await?;
+    assert_eq!(*search.queries.lock().unwrap(), ["Rust Foundation"]);
+    assert_eq!(*bot.web_decisions.lock().unwrap(), 1);
+    assert_eq!(*bot.total_tokens.lock().unwrap(), 7 + 13);
+    assert_eq!(*bot.unquoted.lock().unwrap(), 0);
+    {
+        let replies = bot.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].contains("Jawaban web [1]"));
+        assert_eq!(replies[0].matches(SOURCE).count(), 1);
+    }
+    let next = message("b", GROUP, "111@lid", "Budi", ".ai jelaskan lagi");
+    process_message(&next, &services, bot.clone()).await?;
+    let history = bot.last_metadata()["konteks_grup"].to_string();
+    assert!(history.contains("Jawaban web"));
+    assert!(!history.contains(SNIPPET));
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_can_answer_directly_even_when_old_keywords_match() -> Result<()> {
+    let (services, bot, search) = tool_fixture(WebDecision::Answer(AiResponse {
+        text: "Terjemahannya latest version".into(),
+        usage: TokenUsage::default(),
+    }));
+    let prompt = "Apa bahasa Inggrisnya versi terbaru?";
+    let mut ask = message("a", GROUP, "111@lid", "Budi", prompt);
+    ask.content.mentions_bot = true;
+    process_message(&ask, &services, bot.clone()).await?;
+    assert!(search.queries.lock().unwrap().is_empty());
+    assert_eq!(
+        *bot.replies.lock().unwrap(),
+        ["Terjemahannya latest version"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_tool_respects_access_opt_out_and_manual_search_cooldown() -> Result<()> {
+    let (services, bot, search) = tool_fixture(lookup("Rust"));
+    for msg in [
+        message("a", GROUP, OWNER, "Adit", "Rust"),
+        message("b", "300@g.us", OWNER, "Adit", ".ai Rust"),
+        message("c", GROUP, OWNER, "Adit", ".ai Rust tanpa internet"),
+        message("d", GROUP, OWNER, "Adit", ".ai browse Rust"),
+    ] {
+        process_message(&msg, &services, bot.clone()).await?;
+    }
+    assert_eq!(*bot.web_decisions.lock().unwrap(), 0);
+    assert_eq!(*search.queries.lock().unwrap(), ["Rust"]);
+    // Permintaan alat dari akun yang sama berbagi jeda dengan pencarian manual.
+    let retry = message("e", GROUP, OWNER, "Adit", ".ai Siapa pendiri Rust?");
+    process_message(&retry, &services, bot.clone()).await?;
+    assert_eq!(*search.queries.lock().unwrap(), ["Rust"]);
+    let replies = bot.replies.lock().unwrap();
+    assert!(replies.last().unwrap().contains("Tunggu"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_cannot_export_a_topic_only_found_in_a_quote_or_group_history() -> Result<()> {
+    let (services, bot, search) = tool_fixture(lookup("proyek internal"));
+    let prior = message("a", GROUP, OWNER, "Adit", "proyek internal");
+    process_message(&prior, &services, bot.clone()).await?;
+    let mut ask = message("b", GROUP, "111@lid", "Budi", ".ai Siapa pendiri Rust?");
+    ask.content.quoted_text = Some("proyek internal".into());
+    process_message(&ask, &services, bot.clone()).await?;
+    assert_eq!(*bot.web_decisions.lock().unwrap(), 1);
+    let queries = search.queries.lock().unwrap();
+    assert!(queries.iter().all(|q| !q.contains("internal")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_capability_reply_uses_local_configuration_and_no_quota() -> Result<()> {
+    let (services, bot, search) = tool_fixture(lookup("browser"));
+    let prompt = "apakah kamu bisa browser sesuatu";
+    let mut ask = message("a", GROUP, OWNER, "Adit", prompt);
+    ask.content.replies_to_bot = true;
+    process_message(&ask, &services, bot.clone()).await?;
+    assert_eq!(*bot.web_decisions.lock().unwrap(), 0);
+    assert!(bot.prompts.lock().unwrap().is_empty());
+    assert!(search.queries.lock().unwrap().is_empty());
+    let answer = bot.replies.lock().unwrap()[0].to_lowercase();
+    assert!(answer.contains("bisa") && !answer.contains("tidak bisa"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn capability_reports_manual_or_disabled_search_without_invoking_ai() -> Result<()> {
+    let (mut services, bot, search) = search_fixture();
+    for (id, expected) in [("manual", ".ai browse"), ("disabled", "belum aktif")] {
+        let ask = message(id, GROUP, OWNER, "Adit", ".ai Kamu bisa browsing?");
+        process_message(&ask, &services, bot.clone()).await?;
+        assert!(
+            bot.replies
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains(expected)
+        );
+        services.web_search = None;
+    }
+    assert!(bot.prompts.lock().unwrap().is_empty());
+    assert!(search.queries.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_tool_choices_do_not_use_search_quota() -> Result<()> {
+    let (services, bot, search) = tool_fixture(WebDecision::Answer(AiResponse {
+        text: "Halo juga!".into(),
+        usage: TokenUsage::default(),
+    }));
+    let hello = message("hello", GROUP, OWNER, "Adit", ".ai halo");
+    process_message(&hello, &services, bot.clone()).await?;
+    *bot.next_decision.lock().unwrap() = Some(lookup("Rust Foundation"));
+    let ask = message(
+        "ask",
+        GROUP,
+        OWNER,
+        "Adit",
+        ".ai Kamu bisa browsing siapa ketua Rust Foundation?",
+    );
+    process_message(&ask, &services, bot.clone()).await?;
+    assert_eq!(*bot.web_decisions.lock().unwrap(), 2);
+    assert_eq!(*search.queries.lock().unwrap(), ["Rust Foundation"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "memakai gateway AI untuk dua pertanyaan buatan, Brave dan WhatsApp disimulasikan"]
+async fn live_model_decides_when_to_search_in_a_reply() -> Result<()> {
+    use changli_app::key_rotation::KeyRotator;
+    use changli_infra::ai::{OpenAiCompat, build_http_client};
+
+    let _ = dotenvy::dotenv();
+    let config = changli_infra::Config::from_env()?;
+    let (mut services, bot, search) = search_fixture();
+    services.auto_search = config.brave_auto_search;
+    anyhow::ensure!(
+        services.auto_search,
+        "Aktifkan BRAVE_AUTO_SEARCH untuk tes manual ini"
+    );
+    services.chat = Arc::new(OpenAiCompat::new(
+        "test",
+        config.ai_base_url,
+        config.ai_chat_model,
+        Arc::new(KeyRotator::from_csv(config.ai_api_keys.as_deref(), None)),
+        build_http_client(),
+    ));
+    for (id, text, count) in [
+        ("hello", "Halo, apa kabar?", 0),
+        (
+            "question",
+            "Tolong periksa versi Rust terbaru dari situs resminya dan sertakan sumbernya.",
+            1,
+        ),
+    ] {
+        let mut ask = message(id, GROUP, "111@lid", "Budi", text);
+        ask.content.replies_to_bot = true;
+        process_message(&ask, &services, bot.clone()).await?;
+        assert_eq!(search.queries.lock().unwrap().len(), count);
+        let replies = bot.replies.lock().unwrap();
+        assert_eq!(replies.len(), count + 1);
+        assert!(!replies[count].contains("gangguan pada AI"));
+        assert_eq!(replies[count].contains(SOURCE), count == 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_web_tool_does_not_invent_a_summary_or_retry_the_search() -> Result<()> {
+    let (services, bot, search) = tool_fixture(lookup("gangguan"));
+    let ask = message("a", OWNER, OWNER, "Adit", ".ai Ada gangguan?");
+    process_message(&ask, &services, bot.clone()).await?;
+    assert_eq!(*search.queries.lock().unwrap(), ["gangguan"]);
+    assert_eq!(*bot.web_decisions.lock().unwrap(), 1);
+    let replies = bot.replies.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(!replies[0].contains(SOURCE));
+    assert!(!replies[0].contains("Jawaban web"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn browse_uses_only_the_new_query_and_remembers_the_answer_without_raw_results() -> Result<()>
 {
@@ -729,6 +945,9 @@ struct Bot {
     replies: Mutex<Vec<String>>,
     private: Mutex<UserMemory>,
     next_answer: Mutex<Option<String>>,
+    next_decision: Mutex<Option<WebDecision>>,
+    web_decisions: Mutex<usize>,
+    total_tokens: Mutex<u64>,
     elapsed_ms: Mutex<i64>,
 }
 
@@ -774,6 +993,33 @@ fn fixture() -> (Services, Arc<Bot>) {
 impl ChatProvider for Bot {
     fn name(&self) -> &'static str {
         "test"
+    }
+    async fn chat_with_web(&self, _: &[ChatMessage]) -> Result<WebDecision> {
+        *self.web_decisions.lock().unwrap() += 1;
+        Ok(self
+            .next_decision
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(WebDecision::Unsupported))
+    }
+    async fn answer_with_web(
+        &self,
+        _: &[ChatMessage],
+        call: &WebCall,
+        results: &str,
+    ) -> Result<AiResponse> {
+        assert_eq!(call.id, "call-1");
+        assert!(results.contains(SNIPPET));
+        assert!(results.contains(SOURCE));
+        Ok(AiResponse {
+            text: "Jawaban web [1]".into(),
+            usage: TokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 3,
+                total_tokens: 13,
+            },
+        })
     }
     async fn chat(&self, messages: &[ChatMessage]) -> Result<AiResponse> {
         let mut prompts = self.prompts.lock().unwrap();
@@ -894,7 +1140,8 @@ impl MemoryRepository for Bot {
 
 #[async_trait]
 impl UsageRepository for Bot {
-    async fn log(&self, _: &ParticipantId, _: TokenUsage) -> Result<()> {
+    async fn log(&self, _: &ParticipantId, usage: TokenUsage) -> Result<()> {
+        *self.total_tokens.lock().unwrap() += usage.total_tokens;
         Ok(())
     }
 }

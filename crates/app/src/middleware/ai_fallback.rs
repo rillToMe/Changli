@@ -19,7 +19,6 @@ use crate::context::CommandContext;
 const COMPRESS_THRESHOLD: usize = 20;
 /// Jumlah pesan lama yang diringkas.
 const COMPRESS_BATCH: usize = 15;
-const PROVIDER_ERROR: &str = "Hm… sepertinya ada gangguan pada AI engine. Coba lagi nanti.";
 
 pub struct AiFallbackMiddleware;
 
@@ -39,7 +38,8 @@ impl Middleware for AiFallbackMiddleware {
         // yang sama dicoba lagi segera setelah jeda global berakhir.
         let search = browse::prepare(ctx);
         let quoted_id = ctx.quoted_message_id.as_deref();
-        let text = ((!matches!(&search, Ok(Some(_))) || ctx.message_id.is_empty())
+        let text = ((!matches!(&search, Ok(browse::Plan::Manual(..)))
+            || ctx.message_id.is_empty())
             && !ctx.has_image
             && (ctx.quoted_text.is_none() || quoted_id.is_some()))
         .then_some(ctx.prompt.as_str());
@@ -60,28 +60,13 @@ impl Middleware for AiFallbackMiddleware {
                 return Ok(Flow::Stop);
             }
         };
-        if search.is_some() {
-            let svc = &ctx.services;
-            let wait = svc
-                .cooldowns
-                .check_search(ctx.account_key(), svc.clock.now_millis());
-            if wait > 0 {
-                let notice = format!("Tunggu {} detik sebelum mencari lagi.", wait.div_ceil(1000));
-                ctx.incoming.reply_to_sender(&notice).await?;
-                return Ok(Flow::Stop);
-            }
-        }
         self.respond(ctx, search).await?;
         Ok(Flow::Stop)
     }
 }
 
 impl AiFallbackMiddleware {
-    async fn respond(
-        &self,
-        ctx: &CommandContext,
-        search: Option<browse::Request<'_>>,
-    ) -> anyhow::Result<()> {
+    async fn respond(&self, ctx: &CommandContext, search: browse::Plan<'_>) -> anyhow::Result<()> {
         let svc = &ctx.services;
         let group = svc.group_context.begin_turn(ctx).await;
         let prompt = whatsapp_prompt(
@@ -105,21 +90,12 @@ impl AiFallbackMiddleware {
                 .await?;
         }
         let typing = svc.messaging.start_typing(&ctx.chat);
-        let web = match search {
-            Some(request) => match request.fetch().await {
-                Ok(results) => Some(results),
-                Err(message) => {
-                    ctx.incoming.reply_to_sender(message).await?;
-                    return Ok(());
-                }
-            },
-            None => None,
-        };
-        let (answer, usage) = if !ctx.has_image
-            && web.is_none()
+        let (answer, usage, sources) = if !ctx.has_image
             && let Some(reply) = identity_reply(ctx.is_admin, &ctx.prompt)
+                .map(str::to_owned)
+                .or_else(|| browse::capability_reply(ctx))
         {
-            (reply.to_owned(), None)
+            (reply, None, String::new())
         } else {
             let response = if ctx.has_image {
                 let request = VisionRequest {
@@ -131,32 +107,24 @@ impl AiFallbackMiddleware {
                         .map(|image| image.mimetype.clone())
                         .unwrap_or_else(|| "image/jpeg".into()),
                 };
-                svc.vision.analyze_image(&request).await
+                svc.vision
+                    .analyze_image(&request)
+                    .await
+                    .map(|answer| (answer, String::new()))
+                    .map_err(browse::provider_error)
             } else {
-                let mut messages = build_context(&memory, &prompt, now, &svc.clock.today());
-                if let Some(results) = &web {
-                    results.add_to(&mut messages);
-                }
-                svc.chat.chat(&messages).await
+                let messages = build_context(&memory, &prompt, now, &svc.clock.today());
+                browse::chat(ctx, search, messages).await
             };
             match response {
-                Ok(result) => (result.text, Some(result.usage)),
-                Err(_) if web.is_some() => {
-                    tracing::warn!("AI gagal merangkum pencarian, kirim tautan saja");
-                    (String::new(), None)
-                }
-                Err(err) => {
-                    tracing::error!(vision = ctx.has_image, "AI error: {err:#}");
-                    ctx.incoming.reply_to_sender(PROVIDER_ERROR).await?;
+                Ok((result, sources)) => (result.text, Some(result.usage), sources),
+                Err(message) => {
+                    ctx.incoming.reply_to_sender(&message).await?;
                     return Ok(());
                 }
             }
         };
 
-        let (answer, sources) = match web {
-            Some(results) => results.render(&answer),
-            None => (answer, String::new()),
-        };
         let reply = format_reply(&answer);
         let addressed = address_reply(ctx.is_admin, &reply);
         // Tambahkan URL setelah pemformatan agar karakter pada tautan tetap utuh.

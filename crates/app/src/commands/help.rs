@@ -58,7 +58,11 @@ impl Command for HelpCommand {
                  Brave menerima teks pencarian. Jangan sertakan data pribadi."
             ));
             if ctx.services.auto_search {
-                help.push_str(" Pencarian otomatis aktif untuk pertanyaan aktual seperti harga emas hari ini.");
+                help.push_str(
+                    "\nKamu juga bisa langsung bertanya, misalnya “Berapa harga emas hari ini?” \
+                     Aku akan memutuskan kapan perlu mencari. Tambahkan “tanpa internet” \
+                     untuk melewati pencarian otomatis.",
+                );
             }
         } else if ctx.is_admin {
             help.push_str(

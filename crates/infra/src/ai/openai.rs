@@ -13,8 +13,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use changli_app::key_rotation::{should_rotate, KeyRotator};
-use changli_app::ports::ai::{ChatProvider, VisionProvider};
+use changli_app::key_rotation::{KeyRotator, should_rotate};
+use changli_app::ports::ai::{ChatProvider, VisionProvider, WebCall, WebDecision};
 use changli_domain::{AiResponse, ChatMessage, TokenUsage, VisionRequest};
 use serde::Deserialize;
 use serde_json::json;
@@ -23,45 +23,86 @@ use serde_json::json;
 pub const DEFAULT_MAX_TOKENS: u32 = 500;
 /// Temperature default (meniru Node).
 pub const DEFAULT_TEMPERATURE: f32 = 0.7;
+const WEB_SEARCH: &str = "web_search";
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ChatCompletionResponse {
-    #[serde(default)]
     choices: Vec<Choice>,
-    #[serde(default)]
-    usage: Option<UsageBody>,
+    usage: Option<TokenUsage>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Choice {
-    #[serde(default)]
     message: ChoiceMessage,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Deserialize)]
 struct ChoiceMessage {
-    #[serde(default)]
-    content: String,
+    content: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct UsageBody {
-    #[serde(default)]
-    prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-    #[serde(default)]
-    total_tokens: u64,
+#[derive(Deserialize)]
+struct ToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    function: Function,
 }
 
-impl UsageBody {
-    fn into_usage(self) -> TokenUsage {
-        TokenUsage {
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
-            total_tokens: self.total_tokens,
+#[derive(Deserialize)]
+struct Function {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebArguments {
+    query: String,
+}
+
+impl ChatCompletionResponse {
+    fn decision(self, offered: bool) -> anyhow::Result<WebDecision> {
+        let Some(Choice { message }) = self.choices.into_iter().next() else {
+            anyhow::bail!("Gateway tidak mengembalikan pilihan jawaban");
+        };
+        let usage = self.usage.unwrap_or_default().normalized();
+        let calls = message.tool_calls.unwrap_or_default();
+        if calls.is_empty() {
+            let text = message.content.unwrap_or_default();
+            anyhow::ensure!(!text.trim().is_empty(), "Jawaban gateway kosong");
+            return Ok(WebDecision::Answer(AiResponse { text, usage }));
         }
-        .normalized()
+        // Jangan jalankan panggilan tambahan atau mengirimkan argumen mentah ke log.
+        anyhow::ensure!(
+            offered && calls.len() == 1,
+            "Jumlah panggilan tool tidak valid"
+        );
+        let call = &calls[0];
+        anyhow::ensure!(
+            call.kind == "function"
+                && call.function.name == WEB_SEARCH
+                && !call.id.is_empty()
+                && call.id.len() <= 256
+                && !call.id.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "Panggilan tool tidak valid"
+        );
+        let arguments = call.function.arguments.trim();
+        anyhow::ensure!(
+            arguments.starts_with('{'),
+            "Argumen web_search harus berupa objek"
+        );
+        let args: WebArguments = serde_json::from_str(arguments)
+            .map_err(|_| anyhow::anyhow!("Argumen web_search tidak valid"))?;
+        anyhow::ensure!(!args.query.trim().is_empty(), "Kueri web_search kosong");
+        Ok(WebDecision::Search {
+            call: WebCall {
+                id: call.id.clone(),
+                query: args.query,
+            },
+            usage,
+        })
     }
 }
 
@@ -110,7 +151,8 @@ impl OpenAiCompat {
     }
 
     /// Kirim satu request ke gateway dengan rotasi key + retry.
-    async fn send(&self, body: serde_json::Value) -> anyhow::Result<AiResponse> {
+    async fn send(&self, body: serde_json::Value) -> anyhow::Result<WebDecision> {
+        let offered = body.get("tools").is_some();
         let attempts = self.rotator.len();
         if attempts == 0 {
             anyhow::bail!("{}: tidak ada API key yang dikonfigurasi", self.name);
@@ -128,21 +170,20 @@ impl OpenAiCompat {
                 .bearer_auth(&key)
                 .json(&body)
                 .send()
-                .await?;
+                .await
+                .map_err(|_| anyhow::anyhow!("{}: koneksi gateway gagal", self.name))?;
 
             let status = resp.status();
             if status.is_success() {
-                let parsed: ChatCompletionResponse = resp.json().await?;
-                let text = parsed
-                    .choices
-                    .into_iter()
-                    .next()
-                    .map(|c| c.message.content)
-                    .unwrap_or_default();
-                return Ok(AiResponse {
-                    text,
-                    usage: parsed.usage.unwrap_or_default().into_usage(),
-                });
+                let parsed: ChatCompletionResponse = resp
+                    .json()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("{}: respons gateway tidak valid", self.name))?;
+                return parsed.decision(offered);
+            }
+
+            if offered && matches!(status.as_u16(), 400 | 422 | 501) {
+                return Ok(WebDecision::Unsupported);
             }
 
             if should_rotate(status.as_u16()) {
@@ -156,11 +197,17 @@ impl OpenAiCompat {
                 continue;
             }
 
-            let err_body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("{}: HTTP {} — {}", self.name, status.as_u16(), err_body);
+            anyhow::bail!("{}: HTTP {}", self.name, status.as_u16());
         }
 
         anyhow::bail!("{}: semua key exhausted", self.name)
+    }
+
+    async fn send_answer(&self, body: serde_json::Value) -> anyhow::Result<AiResponse> {
+        match self.send(body).await? {
+            WebDecision::Answer(reply) => Ok(reply),
+            _ => anyhow::bail!("Gateway tidak memberikan jawaban teks"),
+        }
     }
 
     fn text_body(&self, messages: &[ChatMessage]) -> serde_json::Value {
@@ -175,6 +222,57 @@ impl OpenAiCompat {
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         })
+    }
+
+    fn web_body(&self, messages: &[ChatMessage]) -> serde_json::Value {
+        let mut body = self.text_body(messages);
+        body["tool_choice"] = json!("auto");
+        body["tools"] = json!([{
+            "type": "function",
+            "function": {
+                "name": WEB_SEARCH,
+                "description": "Cari informasi publik dengan Brave sekali bila pengguna meminta pencarian atau jawaban perlu verifikasi terkini. Jawab langsung untuk obrolan biasa dan pertanyaan tentang kemampuanmu.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Salin potongan teks persis dari pertanyaan pengguna saat ini. Jangan sertakan metadata, riwayat, kutipan, atau data pribadi."
+                        }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }
+        }]);
+        body
+    }
+
+    fn web_answer_body(
+        &self,
+        messages: &[ChatMessage],
+        call: &WebCall,
+        results: &str,
+    ) -> serde_json::Value {
+        // Tanpa tools pada putaran kedua, sehingga jawaban harus berupa teks.
+        let mut body = self.text_body(messages);
+        let history = body["messages"]
+            .as_array_mut()
+            .expect("text_body berisi daftar pesan");
+        history.push(json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": WEB_SEARCH,
+                    "arguments": json!({"query": call.query}).to_string()
+                }
+            }]
+        }));
+        history.push(json!({"role": "tool", "tool_call_id": call.id, "content": results}));
+        body
     }
 
     fn vision_body(&self, req: &VisionRequest) -> serde_json::Value {
@@ -210,7 +308,21 @@ impl ChatProvider for OpenAiCompat {
     }
 
     async fn chat(&self, messages: &[ChatMessage]) -> anyhow::Result<AiResponse> {
-        self.send(self.text_body(messages)).await
+        self.send_answer(self.text_body(messages)).await
+    }
+
+    async fn chat_with_web(&self, messages: &[ChatMessage]) -> anyhow::Result<WebDecision> {
+        self.send(self.web_body(messages)).await
+    }
+
+    async fn answer_with_web(
+        &self,
+        messages: &[ChatMessage],
+        call: &WebCall,
+        results: &str,
+    ) -> anyhow::Result<AiResponse> {
+        self.send_answer(self.web_answer_body(messages, call, results))
+            .await
     }
 }
 
@@ -221,7 +333,7 @@ impl VisionProvider for OpenAiCompat {
     }
 
     async fn analyze_image(&self, request: &VisionRequest) -> anyhow::Result<AiResponse> {
-        self.send(self.vision_body(request)).await
+        self.send_answer(self.vision_body(request)).await
     }
 }
 
@@ -248,6 +360,142 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "hai");
         assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
+        assert!(body.get("tools").is_none());
+    }
+
+    fn tool_call() -> serde_json::Value {
+        json!({
+            "id": "call_42", "type": "function",
+            "function": {"name": "web_search", "arguments": r#"{"query":"cuaca Bali"}"#}
+        })
+    }
+
+    fn completion(message: serde_json::Value) -> ChatCompletionResponse {
+        serde_json::from_value(json!({
+            "choices": [{"message": message}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn offers_one_optional_search_and_accepts_a_direct_answer() {
+        let body = provider("m").web_body(&[ChatMessage::user("hai")]);
+        assert_eq!(body["tool_choice"], "auto");
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "function");
+        let function = &tools[0]["function"];
+        assert_eq!(function["name"], "web_search");
+        assert_eq!(function["parameters"]["required"], json!(["query"]));
+        assert_eq!(function["parameters"]["additionalProperties"], false);
+        let reply = completion(json!({"content":"Hai!", "tool_calls":null}));
+        let WebDecision::Answer(answer) = reply.decision(true).unwrap() else {
+            panic!()
+        };
+        assert_eq!(answer.text, "Hai!");
+        assert_eq!(answer.usage.total_tokens, 16);
+    }
+
+    #[test]
+    fn null_content_tool_call_is_paired_with_its_result_and_no_more_tools() {
+        let reply = completion(json!({"content":null, "tool_calls":[tool_call()]}));
+        let WebDecision::Search { call, usage } = reply.decision(true).unwrap() else {
+            panic!()
+        };
+        assert_eq!(call.query, "cuaca Bali");
+        assert_eq!(usage.total_tokens, 16);
+        let input = [
+            ChatMessage::system("instruksi"),
+            ChatMessage::user("cuaca Bali"),
+        ];
+        let results = r#"{"hasil_web":[{"judul":"Ramalan"}]}"#;
+        let body = provider("m").web_answer_body(&input, &call, results);
+        assert!(body.get("tools").is_none());
+        let msgs = &body["messages"];
+        assert_eq!(msgs[1]["content"], "cuaca Bali");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["tool_calls"], json!([tool_call()]));
+        assert_eq!(
+            msgs[3],
+            json!({"role":"tool", "tool_call_id":"call_42", "content":results})
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_malformed_or_additional_calls_without_echoing_arguments() {
+        let mut unknown = tool_call();
+        unknown["function"]["name"] = json!("other");
+        let mut missing_id = tool_call();
+        missing_id["id"] = json!("");
+        for calls in [
+            json!([unknown]),
+            json!([missing_id]),
+            json!([tool_call(), tool_call()]),
+        ] {
+            assert!(
+                completion(json!({"tool_calls":calls}))
+                    .decision(true)
+                    .is_err()
+            );
+        }
+        for args in [
+            "secret",
+            r#"["secret"]"#,
+            r#"{"query":"secret","extra":1}"#,
+            r#"{"query":" "}"#,
+        ] {
+            let mut call = tool_call();
+            call["function"]["arguments"] = json!(args);
+            let error = completion(json!({"tool_calls":[call]}))
+                .decision(true)
+                .err()
+                .unwrap();
+            assert!(!error.to_string().contains("secret"));
+        }
+        assert!(
+            completion(json!({"tool_calls":[tool_call()]}))
+                .decision(false)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_tool_offer_can_fall_back_without_exposing_the_gateway_error() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut p = provider("m");
+        p.base_url = format!("http://{}", listener.local_addr().unwrap());
+        p.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let server = std::thread::spawn(move || {
+            for status in [400, 422, 501, 400] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut size = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = len.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; size]).unwrap();
+                write!(stream, "HTTP/1.1 {status} Error\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret").unwrap();
+            }
+        });
+        let input = [ChatMessage::user("hai")];
+        for _ in 0..3 {
+            assert!(matches!(
+                p.chat_with_web(&input).await.unwrap(),
+                WebDecision::Unsupported
+            ));
+        }
+        let error = p.chat(&input).await.unwrap_err();
+        assert!(!error.to_string().contains("secret"));
+        server.join().unwrap();
     }
 
     #[test]

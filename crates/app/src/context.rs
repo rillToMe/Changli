@@ -15,6 +15,7 @@ use crate::ports::{
     clock::Clock,
     messaging::{IncomingMessagePort, MessagingPort},
     repositories::{MemoryRepository, UsageRepository},
+    search::WebSearch,
     transcript::TranscriptSource,
 };
 
@@ -124,6 +125,8 @@ pub struct Services {
     pub chat: Arc<dyn ChatProvider>,
     pub summarizer: Arc<dyn ChatProvider>,
     pub vision: Arc<dyn VisionProvider>,
+    pub web_search: Option<Arc<dyn WebSearch>>,
+    pub auto_search: bool,
     pub memory: Arc<dyn MemoryRepository>,
     pub group_context: Arc<GroupContext>,
     pub usage: Arc<dyn UsageRepository>,

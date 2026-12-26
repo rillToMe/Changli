@@ -18,13 +18,15 @@ pub const DEFAULT_XKIRO_MODEL: &str = "qwen/qwen3.7-flash:free";
 pub const DEFAULT_XKIRO_VISION_MODEL: &str = "qwen/qwen3-vl-plus:free";
 
 /// Konfigurasi runtime lengkap.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub prefix: String,
     pub log_level: String,
     pub admin_lid: Option<String>,
     pub allowed_group: Option<String>,
     pub group_context_groups: Option<String>,
+    pub brave_api_key: Option<String>,
+    pub brave_auto_search: bool,
 
     /// Base URL gateway AI (OpenAI-compatible), mis. `https://api.xkiro.com/v1`.
     pub ai_base_url: String,
@@ -74,6 +76,11 @@ impl Config {
             admin_lid: get("ADMIN_LID"),
             allowed_group: get("ALLOWED_GROUP"),
             group_context_groups: get("GROUP_CONTEXT_GROUPS"),
+            brave_api_key: get("BRAVE_API_KEY")
+                .or_else(|| get("BRAVE_SEARCH_API_KEY"))
+                .map(|key| key.trim().to_owned()),
+            brave_auto_search: get("BRAVE_AUTO_SEARCH")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
 
             ai_base_url,
             ai_api_keys,

@@ -1,5 +1,6 @@
 //! Jalankan alur pesan lengkap tanpa koneksi ke WhatsApp, AI, atau data pengguna.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -10,6 +11,7 @@ use changli_app::ports::{
     clock::Clock,
     messaging::{IncomingMessagePort, MessagingPort, SentMessage, TypingGuard},
     repositories::{MemoryRepository, UsageRepository},
+    search::{SearchError, SearchHit, WebSearch},
     transcript::TranscriptSource,
 };
 use changli_app::{AccessPolicy, Services, process_message};
@@ -454,8 +456,275 @@ async fn vision_receives_group_context_and_its_reply_reaches_chat() -> Result<()
     Ok(())
 }
 
+const SOURCE: &str = "https://rust.example/berita";
+const SNIPPET: &str = "Cuplikan mentah khusus untuk pencarian saat ini";
+
+#[derive(Default)]
+struct Search {
+    queries: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl WebSearch for Search {
+    async fn search(&self, query: &str) -> Result<Vec<SearchHit>, SearchError> {
+        self.queries.lock().unwrap().push(query.to_owned());
+        match query {
+            "kosong" => Ok(vec![]),
+            "kuota" => Err(SearchError::RateLimited),
+            "gangguan" => Err(SearchError::Unavailable),
+            "ditolak" => Err(SearchError::Unauthorized),
+            _ => Ok(vec![SearchHit {
+                title: "Pengumuman rilis".into(),
+                url: SOURCE.into(),
+                snippet: SNIPPET.into(),
+                date: Some("2026-12-26".into()),
+            }]),
+        }
+    }
+}
+
+fn search_fixture() -> (Services, Arc<Bot>, Arc<Search>) {
+    let (mut services, bot) = fixture();
+    let search = Arc::new(Search::default());
+    services.web_search = Some(search.clone());
+    (services, bot, search)
+}
+
+#[tokio::test]
+async fn browse_uses_only_the_new_query_and_remembers_the_answer_without_raw_results() -> Result<()>
+{
+    let (services, bot, search) = search_fixture();
+    let prior = message("a", GROUP, "222@lid", "Afa", "rapat internal");
+    process_message(&prior, &services, bot.clone()).await?;
+    let mut ask = message("b", GROUP, "111@lid", "Budi", ".ai browse versi Rust");
+    ask.content.quoted_message_id = Some("a".into());
+    ask.content.quoted_text = Some("rapat internal".into());
+    *bot.next_answer.lock().unwrap() = Some("Rilis Rust telah tersedia [1].".into());
+    process_message(&ask, &services, bot.clone()).await?;
+    // Simulasikan pengiriman ulang ketika cooldown sudah berlalu.
+    *bot.elapsed_ms.lock().unwrap() = 10_000;
+    process_message(&ask, &services, bot.clone()).await?;
+    assert_eq!(*search.queries.lock().unwrap(), ["versi Rust"]);
+    assert_eq!(*bot.unquoted.lock().unwrap(), 0);
+    {
+        let replies = bot.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].contains("Rilis Rust telah tersedia"));
+        assert_eq!(replies[0].matches(SOURCE).count(), 1);
+    }
+    let mut followup = message("c", GROUP, "111@lid", "Budi", "jelasin lagi dong");
+    followup.content.replies_to_bot = true;
+    process_message(&followup, &services, bot.clone()).await?;
+    let prompts = bot.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains(SNIPPET));
+    assert!(prompts[1].contains("Rilis Rust telah tersedia"));
+    assert!(!prompts[1].contains(SNIPPET));
+    assert_eq!(search.queries.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dm_browse_delivers_only_links_from_the_provider() -> Result<()> {
+    let (services, bot, search) = search_fixture();
+    let ask = message("a", OWNER, OWNER, "Adit", ".ai browse rilis Rust");
+    *bot.next_answer.lock().unwrap() = Some("Versi baru [1]. https://palsu.example/link".into());
+    process_message(&ask, &services, bot.clone()).await?;
+    assert_eq!(*search.queries.lock().unwrap(), ["rilis Rust"]);
+    let replies = bot.replies.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].contains(SOURCE));
+    assert!(!replies[0].contains("palsu.example"));
+    let memory = bot.private.lock().unwrap();
+    assert_eq!(memory.messages.len(), 2);
+    assert!(
+        memory
+            .messages
+            .iter()
+            .all(|entry| !entry.content.contains(SNIPPET))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn browse_by_mention_and_reply_obeys_access_and_ignores_passive_chat() -> Result<()> {
+    let (services, bot, search) = search_fixture();
+    for msg in [
+        message("a", GROUP, "111@lid", "Afa", "cari di web grup"),
+        message("b", "300@g.us", OWNER, "Adit", ".ai browse grup"),
+        message("c", "111@lid", "111@lid", "Afa", ".ai browse pribadi"),
+    ] {
+        process_message(&msg, &services, bot.clone()).await?;
+    }
+    assert!(search.queries.lock().unwrap().is_empty());
+    assert!(bot.replies.lock().unwrap().is_empty());
+    let mut mention = message("d", GROUP, "111@lid", "Afa", "cari di web versi Rust");
+    mention.content.mentions_bot = true;
+    process_message(&mention, &services, bot.clone()).await?;
+    *bot.elapsed_ms.lock().unwrap() = 10_000;
+    let mut reply = message("e", GROUP, "111@lid", "Afa", "cari di web fitur Rust");
+    reply.content.replies_to_bot = true;
+    reply.content.quoted_text = Some("keterangan sebelumnya".into());
+    process_message(&reply, &services, bot.clone()).await?;
+    assert_eq!(
+        *search.queries.lock().unwrap(),
+        ["versi Rust", "fitur Rust"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_web_search_requires_opt_in_and_an_ai_invocation() -> Result<()> {
+    let (mut services, bot, search) = search_fixture();
+    let question = message("a", GROUP, OWNER, "Adit", ".ai harga emas hari ini");
+    process_message(&question, &services, bot.clone()).await?;
+    services.auto_search = true;
+    let passive = message("b", GROUP, OWNER, "Adit", "harga emas hari ini");
+    process_message(&passive, &services, bot.clone()).await?;
+    let greeting = message("hello", GROUP, OWNER, "Adit", ".ai apa kabar?");
+    process_message(&greeting, &services, bot.clone()).await?;
+    assert!(search.queries.lock().unwrap().is_empty());
+    let mut question = message("c", GROUP, OWNER, "Adit", "harga emas hari ini");
+    question.content.mentions_bot = true;
+    process_message(&question, &services, bot.clone()).await?;
+    assert_eq!(*search.queries.lock().unwrap(), ["harga emas hari ini"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_browse_queries_do_not_spend_quota() -> Result<()> {
+    let (services, bot, search) = search_fixture();
+    for (index, query) in [String::new(), "a".repeat(601), "kata ".repeat(76)]
+        .iter()
+        .enumerate()
+    {
+        *bot.elapsed_ms.lock().unwrap() = index as i64 * 10_000;
+        let ask = message(
+            &index.to_string(),
+            GROUP,
+            OWNER,
+            "Adit",
+            &format!(".ai browse {query}"),
+        );
+        process_message(&ask, &services, bot.clone()).await?;
+    }
+    assert!(search.queries.lock().unwrap().is_empty());
+    assert!(bot.prompts.lock().unwrap().is_empty());
+    assert_eq!(bot.replies.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_data_and_media_are_rejected_before_search_or_group_storage() -> Result<()> {
+    let (mut services, bot, search) = search_fixture();
+    services.auto_search = true;
+    for (i, text) in [
+        ".ai browse BRAVE_API_KEY=contoh_rahasia",
+        ".ai browse BRAVE_SEARCH_API_KEY=contoh_rahasia",
+        ".ai browse XKIRO_API_KEYS=contoh_rahasia",
+        ".ai browse email contoh_rahasia@example.org",
+        ".ai browse kontak +62 812-3456-7890",
+        ".ai browse nomor 0812-3456-7890",
+        ".ai harga emas hari ini token=contoh_rahasia",
+        ".ai browse gambar pribadi",
+        ".ai browse sekali lihat",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut ask = message(&i.to_string(), GROUP, OWNER, "Adit", text);
+        ask.content.has_image = text.ends_with("gambar pribadi");
+        ask.content.view_once = text.ends_with("sekali lihat");
+        process_message(&ask, &services, bot.clone()).await?;
+    }
+    assert!(search.queries.lock().unwrap().is_empty());
+    assert!(bot.prompts.lock().unwrap().is_empty());
+    let safe = message("safe", GROUP, OWNER, "Adit", ".ai browse belajar Rust");
+    process_message(&safe, &services, bot.clone()).await?;
+    assert_eq!(*search.queries.lock().unwrap(), ["belajar Rust"]);
+    let prompts = bot.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    for private in [
+        "contoh_rahasia",
+        "3456-7890",
+        "gambar pribadi",
+        "sekali lihat",
+    ] {
+        assert!(!prompts[0].contains(private));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn browse_delivers_links_once_when_ai_returns_an_empty_response() -> Result<()> {
+    let (services, bot, _) = search_fixture();
+    let ask = message("a", GROUP, OWNER, "Adit", ".ai browse fitur baru Rust");
+    *bot.next_answer.lock().unwrap() = Some(String::new());
+    process_message(&ask, &services, bot.clone()).await?;
+    let replies = bot.replies.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].matches(SOURCE).count(), 1);
+    assert!(replies[0].contains("belum bisa merangkum"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_search_without_results_never_invents_an_answer() -> Result<()> {
+    for query in ["kosong", "kuota", "gangguan", "ditolak", "nonaktif"] {
+        let (mut services, bot, search) = search_fixture();
+        if query == "nonaktif" {
+            services.web_search = None;
+        }
+        let ask = message("a", GROUP, OWNER, "Adit", &format!(".ai browse {query}"));
+        process_message(&ask, &services, bot.clone()).await?;
+        assert_eq!(
+            search.queries.lock().unwrap().len(),
+            usize::from(query != "nonaktif")
+        );
+        assert!(bot.prompts.lock().unwrap().is_empty(), "{query}");
+        let replies = bot.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1, "{query}");
+        assert!(!replies[0].trim().is_empty());
+        assert!(!replies[0].contains(SOURCE));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn browse_limits_requests_across_groups_and_devices() -> Result<()> {
+    let (services, bot, search) = search_fixture();
+    for (id, elapsed, chat, sender, topic) in [
+        ("a", 0, GROUP, "111@lid", "a"),
+        ("b", 500, OTHER, "222@lid", "b"),
+        ("retry", 1_500, OTHER, "222@lid", "b"),
+        ("c", 3_000, OTHER, "111:75@lid", "c"),
+        ("d", 9_000, GROUP, "111@lid", "d"),
+    ] {
+        *bot.elapsed_ms.lock().unwrap() = elapsed;
+        let ask = message(
+            id,
+            chat,
+            sender,
+            "Afa",
+            &format!(".ai browse topik {topic}"),
+        );
+        process_message(&ask, &services, bot.clone()).await?;
+    }
+    assert_eq!(
+        *search.queries.lock().unwrap(),
+        ["topik a", "topik b", "topik d"]
+    );
+    assert!(bot.replies.lock().unwrap()[1].contains("Tunggu 1 detik"));
+    // Deduplikasi teks delapan detik akan memblokir percobaan kedua akun B.
+    assert_eq!(*bot.text_claims.lock().unwrap(), 0);
+    Ok(())
+}
+
 #[derive(Default)]
 struct Bot {
+    claimed: Mutex<HashSet<(ChatId, ParticipantId, String)>>,
+    text_claims: Mutex<usize>,
+    unquoted: Mutex<usize>,
     prompts: Mutex<Vec<String>>,
     replies: Mutex<Vec<String>>,
     private: Mutex<UserMemory>,
@@ -481,6 +750,8 @@ fn fixture() -> (Services, Arc<Bot>) {
     let services = Services {
         messaging: bot.clone(),
         chat: bot.clone(),
+        web_search: None,
+        auto_search: false,
         summarizer: bot.clone(),
         vision: bot.clone(),
         memory: bot.clone(),
@@ -557,15 +828,23 @@ impl IncomingMessagePort for Bot {
 impl MessagingPort for Bot {
     async fn claim_incoming(
         &self,
-        _: &ChatId,
-        _: &ParticipantId,
-        _: &str,
-        _: Option<&str>,
+        chat: &ChatId,
+        sender: &ParticipantId,
+        id: &str,
+        text: Option<&str>,
         _: Option<&str>,
     ) -> Result<bool> {
-        Ok(true)
+        if text.is_some() {
+            *self.text_claims.lock().unwrap() += 1;
+        }
+        Ok(self
+            .claimed
+            .lock()
+            .unwrap()
+            .insert((chat.clone(), sender.clone(), id.to_owned())))
     }
     async fn send_text(&self, _: &ChatId, text: &str) -> Result<SentMessage> {
+        *self.unquoted.lock().unwrap() += 1;
         self.reply_to_sender(text).await
     }
     fn start_typing(&self, _: &ChatId) -> TypingGuard {

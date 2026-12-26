@@ -20,9 +20,10 @@ use anyhow::Result;
 use changli_app::ai::group::GroupContext;
 use changli_app::key_rotation::KeyRotator;
 use changli_app::ports::clock::Clock;
+use changli_app::ports::search::WebSearch;
 use changli_app::{AccessPolicy, Services};
 
-use crate::ai::{build_http_client, OpenAiCompat, YoutubeTranscriptSource};
+use crate::ai::{BraveSearch, OpenAiCompat, YoutubeTranscriptSource, build_http_client};
 use crate::persistence::{
     JsonGroupRepository, JsonMemoryRepository, JsonUsageRepository, TranscriptCache,
 };
@@ -39,8 +40,23 @@ pub struct App {
 /// `whatsapp_client` dibutuhkan oleh `MessagingPort`; karena client baru ada
 /// setelah `Bot::build`, provider AI + repo dibangun lebih dulu dan messaging
 /// di-inject belakangan lewat [`Services`] yang di-rebuild.
-pub async fn build_services(config: &Config, whatsapp: Arc<dyn changli_app::ports::messaging::MessagingPort>) -> Result<Services> {
+pub async fn build_services(
+    config: &Config,
+    whatsapp: Arc<dyn changli_app::ports::messaging::MessagingPort>,
+) -> Result<Services> {
     let http = build_http_client();
+    let web_search = config
+        .brave_api_key
+        .as_deref()
+        .and_then(|key| match BraveSearch::new(key) {
+            Ok(search) => Some(Arc::new(search) as Arc<dyn WebSearch>),
+            Err(_) => {
+                tracing::warn!("Brave Search tidak dapat diaktifkan. Periksa BRAVE_API_KEY.");
+                None
+            }
+        });
+    let auto_search = web_search.is_some() && config.brave_auto_search;
+    tracing::info!(enabled = web_search.is_some(), auto_search, "Brave Search");
 
     // Data dir & komponen persistence.
     logger::ensure_dir(&config.data_dir)?;
@@ -111,6 +127,8 @@ pub async fn build_services(config: &Config, whatsapp: Arc<dyn changli_app::port
         chat,
         summarizer,
         vision,
+        web_search,
+        auto_search,
         memory,
         group_context,
         usage,

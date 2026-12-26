@@ -302,6 +302,7 @@ dependencies = [
  "async-trait",
  "changli-domain",
  "dashmap",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

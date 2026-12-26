@@ -7,4 +7,5 @@ pub mod ai;
 pub mod clock;
 pub mod messaging;
 pub mod repositories;
+pub mod search;
 pub mod transcript;

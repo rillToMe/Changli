@@ -51,6 +51,20 @@ impl Command for HelpCommand {
             "📖 Available Commands:\n\n{list}\n\n💬 Mau tanya AI? {tip}\n\n\
              Untuk lanjut ngobrol, pilih *Balas* pada pesan Changli dan tulis pertanyaanmu tanpa @ atau {prefix}."
         );
+        if ctx.services.web_search.is_some() {
+            help.push_str(&format!(
+                "\n\n*Cari di web*\n{prefix} browse versi Rust terbaru\n\
+                 Bisa juga mention atau balas Changli dengan “cari di web” diikuti topiknya. \
+                 Brave menerima teks pencarian. Jangan sertakan data pribadi."
+            ));
+            if ctx.services.auto_search {
+                help.push_str(" Pencarian otomatis aktif untuk pertanyaan aktual seperti harga emas hari ini.");
+            }
+        } else if ctx.is_admin {
+            help.push_str(
+                "\n\nPencarian web belum aktif. Isi BRAVE_API_KEY di .env lalu jalankan ulang bot.",
+            );
+        }
         if ctx.services.access.group_context_enabled(&ctx.chat) {
             help.push_str(&format!(
                 "\n\nChangli menyimpan konteks grup ini di perangkat bot selama {HOURS} jam, termasuk pesan tanpa mention. Saat kamu memanggil AI, penyedia AI menerima hingga {LIMIT} pesan terbaru, ringkasan topik lama, dan percakapanmu dengan Changli di grup ini."

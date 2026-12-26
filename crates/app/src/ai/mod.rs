@@ -5,4 +5,5 @@ pub(crate) mod browse;
 pub mod context;
 pub(crate) mod format;
 pub mod group;
+pub(crate) mod identity;
 pub mod prompt;

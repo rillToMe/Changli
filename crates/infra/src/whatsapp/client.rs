@@ -15,6 +15,7 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::ConnectFailureReason;
 
 use crate::config::Config;
+use crate::whatsapp::delivery::LiveMessages;
 use crate::whatsapp::event::handle_message;
 use crate::whatsapp::session::{SessionStart, open_store};
 
@@ -43,9 +44,11 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
     let services_slot: Arc<OnceLock<Weak<Services>>> = Arc::new(OnceLock::new());
 
     let slot_for_handler = services_slot.clone();
+    let live = LiveMessages::new(chrono::Utc::now().timestamp_millis());
 
     let bot = Bot::builder()
         .with_backend(store.clone())
+        .with_event_handler(live.clone())
         .on_qr_code(|code, timeout| async move {
             tracing::info!("QR code diterima (valid {}s)", timeout.as_secs());
             render_qr(&code);
@@ -64,13 +67,6 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
             },
         )
         .on_event(|event, _client| async move {
-            if let Event::UndecryptableMessage(failure) = event.as_ref() {
-                tracing::warn!(
-                    id = %failure.info.id,
-                    offline = failure.info.is_offline,
-                    "pesan WhatsApp belum bisa dibaca"
-                );
-            }
             // Diagnostik: log SEMUA event (kecuali pesan, yang sudah punya log
             // sendiri) supaya terlihat apa yang sebenarnya dipancarkan bus.
             let kind = event.kind();
@@ -80,9 +76,12 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
         })
         .on_message(move |ctx| {
             let slot = slot_for_handler.clone();
+            let accepted = live.accepts(&ctx.info);
             async move {
-                // Diagnostik: catat SEMUA pesan yang sampai ke adapter sebelum
-                // filter apa pun, supaya kelihatan apakah event handler menyala.
+                if !accepted {
+                    tracing::debug!(id = %ctx.info.id, "pesan lama atau offline diabaikan");
+                    return;
+                }
                 tracing::info!(
                     id = %ctx.info.id,
                     chat = %ctx.info.source.chat,
@@ -147,6 +146,7 @@ pub async fn run(config: Config) -> Result<()> {
         // bisa baru dijalankan setelah handle selesai.
         let (handler, logout) = ChannelEventHandler::new();
         let _subscription = client.subscribe(EventInterest::of(&[EventKind::LoggedOut]), handler);
+        tracing::info!("Mode live aktif, pesan lama dan antrean offline diabaikan");
         let mut handle = bot.spawn();
         tokio::select! {
             biased;

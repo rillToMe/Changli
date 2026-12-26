@@ -9,10 +9,10 @@ use changli_domain::{ChatMessage, MemoryEntry, Role, UserMemory, VisionRequest};
 
 use super::traits::{Flow, Middleware};
 use crate::ai::address::{address_reply, identity_reply};
-use crate::ai::browse;
-use crate::ai::context::{build_context, whatsapp_prompt};
+use crate::ai::context::{build_context, history_message, whatsapp_prompt};
 use crate::ai::format::format_reply;
-use crate::ai::prompt::{COMPRESS_PROMPT, WHATSAPP_FORMAT, WHATSAPP_SENDER};
+use crate::ai::prompt::{COMPRESS_PROMPT, conversation_prompt};
+use crate::ai::{browse, identity};
 use crate::context::CommandContext;
 
 /// Ambang jumlah pesan sebelum memory dikompresi.
@@ -21,6 +21,11 @@ const COMPRESS_THRESHOLD: usize = 20;
 const COMPRESS_BATCH: usize = 15;
 
 pub struct AiFallbackMiddleware;
+
+enum ReplyPlan<'a> {
+    Persona { fallback: &'static str },
+    Regular(browse::Plan<'a>),
+}
 
 #[async_trait]
 impl Middleware for AiFallbackMiddleware {
@@ -53,20 +58,35 @@ impl Middleware for AiFallbackMiddleware {
             return Ok(Flow::Stop);
         }
 
-        let search = match search {
-            Ok(request) => request,
-            Err(message) => {
-                ctx.incoming.reply_to_sender(&message).await?;
-                return Ok(Flow::Stop);
+        match identity::classify(ctx.is_admin, &ctx.prompt) {
+            identity::Intent::Local(reply) => {
+                ctx.incoming
+                    .reply_to_sender(&address_reply(ctx.is_admin, reply))
+                    .await?;
             }
-        };
-        self.respond(ctx, search).await?;
+            identity::Intent::Persona { question, fallback } => {
+                // Simpan pertanyaan netral di DM dan grup. Tidak perlu mengirim gambar ke AI.
+                let question_ctx = CommandContext {
+                    prompt: question.to_owned(),
+                    has_image: false,
+                    ..ctx.clone()
+                };
+                self.respond(&question_ctx, ReplyPlan::Persona { fallback })
+                    .await?;
+            }
+            identity::Intent::Other => match search {
+                Ok(plan) => self.respond(ctx, ReplyPlan::Regular(plan)).await?,
+                Err(message) => {
+                    ctx.incoming.reply_to_sender(&message).await?;
+                }
+            },
+        }
         Ok(Flow::Stop)
     }
 }
 
 impl AiFallbackMiddleware {
-    async fn respond(&self, ctx: &CommandContext, search: browse::Plan<'_>) -> anyhow::Result<()> {
+    async fn respond(&self, ctx: &CommandContext, plan: ReplyPlan<'_>) -> anyhow::Result<()> {
         let svc = &ctx.services;
         let group = svc.group_context.begin_turn(ctx).await;
         let prompt = whatsapp_prompt(
@@ -99,7 +119,8 @@ impl AiFallbackMiddleware {
         } else {
             let response = if ctx.has_image {
                 let request = VisionRequest {
-                    prompt: format!("{prompt}\n\n{WHATSAPP_SENDER}\n{WHATSAPP_FORMAT}"),
+                    system_prompt: conversation_prompt(ctx.is_admin, &svc.clock.today()),
+                    prompt,
                     base64_image: ctx.incoming.download_image_base64().await?,
                     mime_type: ctx
                         .quoted_image
@@ -113,8 +134,21 @@ impl AiFallbackMiddleware {
                     .map(|answer| (answer, String::new()))
                     .map_err(browse::provider_error)
             } else {
-                let messages = build_context(&memory, &prompt, now, &svc.clock.today());
-                browse::chat(ctx, search, messages).await
+                let messages =
+                    build_context(&memory, &prompt, now, &svc.clock.today(), ctx.is_admin);
+                match plan {
+                    ReplyPlan::Persona { fallback } => {
+                        let answer = identity::persona_reply(
+                            svc.chat.as_ref(),
+                            messages,
+                            ctx.is_admin,
+                            fallback,
+                        )
+                        .await;
+                        Ok((answer, String::new()))
+                    }
+                    ReplyPlan::Regular(search) => browse::chat(ctx, search, messages).await,
+                }
             };
             match response {
                 Ok((result, sources)) => (result.text, Some(result.usage), sources),
@@ -125,7 +159,10 @@ impl AiFallbackMiddleware {
             }
         };
 
-        let reply = format_reply(&answer);
+        let (reply, sources) = match identity::correction(ctx.is_admin, &answer) {
+            Some(safe) => (safe.to_owned(), String::new()),
+            None => (format_reply(&answer), sources),
+        };
         let addressed = address_reply(ctx.is_admin, &reply);
         // Tambahkan URL setelah pemformatan agar karakter pada tautan tetap utuh.
         let outgoing = format!("{addressed}{sources}");
@@ -172,20 +209,12 @@ impl AiFallbackMiddleware {
             return Ok(());
         }
 
-        let old: Vec<ChatMessage> = memory.messages[..COMPRESS_BATCH]
-            .iter()
-            .map(|m| ChatMessage {
-                role: match m.role {
-                    Role::User => changli_domain::ChatRole::User,
-                    Role::Assistant => changli_domain::ChatRole::Assistant,
-                    Role::System => changli_domain::ChatRole::System,
-                },
-                content: m.content.clone(),
-            })
-            .collect();
-
         let mut prompt = vec![ChatMessage::system(COMPRESS_PROMPT)];
-        prompt.extend(old);
+        prompt.extend(
+            memory.messages[..COMPRESS_BATCH]
+                .iter()
+                .filter_map(history_message),
+        );
 
         match ctx.services.chat.chat(&prompt).await {
             Ok(summary) => {

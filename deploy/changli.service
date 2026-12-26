@@ -1,0 +1,19 @@
+[Unit]
+Description=Changli WhatsApp bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=changli
+WorkingDirectory=/home/changli/deploy/changli-ai
+ExecStart=/home/changli/deploy/changli-ai/changli
+Restart=always
+RestartSec=10s
+KillSignal=SIGINT
+TimeoutStopSec=60s
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

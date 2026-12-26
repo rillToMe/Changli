@@ -76,6 +76,10 @@ pub(crate) fn address_reply(is_admin: bool, text: &str) -> Cow<'_, str> {
     } else {
         ' '
     };
+    if separator == ' ' && (body.starts_with("Aku ") || body.starts_with("Kamu ")) {
+        let (first, rest) = body.split_at(1);
+        return Cow::Owned(format!("Sayang, {}{rest}", first.to_ascii_lowercase()));
+    }
     Cow::Owned(format!("Sayang,{separator}{body}"))
 }
 

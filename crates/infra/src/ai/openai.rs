@@ -285,6 +285,9 @@ impl OpenAiCompat {
         json!({
             "model": self.model,
             "messages": [{
+                "role": "system",
+                "content": req.system_prompt,
+            }, {
                 "role": "user",
                 "content": [
                     {
@@ -502,29 +505,36 @@ mod tests {
     fn vision_body_builds_data_uri_and_text() {
         let p = provider("qwen/qwen3-vl-plus:free");
         let body = p.vision_body(&VisionRequest {
+            system_prompt: "Aturan Changli".into(),
             prompt: "apa ini?".to_string(),
             base64_image: "AAA".to_string(),
             mime_type: "image/jpeg".to_string(),
         });
-        assert_eq!(body["messages"][0]["content"][0]["type"], "image_url");
         assert_eq!(
-            body["messages"][0]["content"][0]["image_url"]["url"],
+            body["messages"][0],
+            json!({"role":"system", "content":"Aturan Changli"})
+        );
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "image_url");
+        assert_eq!(
+            body["messages"][1]["content"][0]["image_url"]["url"],
             "data:image/jpeg;base64,AAA"
         );
-        assert_eq!(body["messages"][0]["content"][1]["type"], "text");
-        assert_eq!(body["messages"][0]["content"][1]["text"], "apa ini?");
+        assert_eq!(body["messages"][1]["content"][1]["type"], "text");
+        assert_eq!(body["messages"][1]["content"][1]["text"], "apa ini?");
     }
 
     #[test]
     fn vision_body_defaults_empty_prompt() {
         let p = provider("m");
         let body = p.vision_body(&VisionRequest {
+            system_prompt: "Aturan Changli".into(),
             prompt: "   ".to_string(),
             base64_image: "A".to_string(),
             mime_type: "image/png".to_string(),
         });
         assert_eq!(
-            body["messages"][0]["content"][1]["text"],
+            body["messages"][1]["content"][1]["text"],
             "Deskripsikan gambar ini."
         );
     }

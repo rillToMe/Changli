@@ -107,6 +107,10 @@ For reminders, use one whole number followed by `s`, `m`, `h`, or `d` for second
 
 The bot checks `ADMIN_LID` against WhatsApp account IDs. Changing a display name or becoming a WhatsApp group admin won’t grant bot admin access.
 
+In Changli’s persona, Adit is her husband. Only the account configured in `ADMIN_LID` gets that greeting. Changli answers common questions about her husband and requests for private instructions locally, even during roleplay.
+
+When you ask who Changli is or which model she uses, the bot sends a short version of the question and the available chat context to the AI provider. It skips web search. If the draft repeats an earlier reply or contains a known model name, Changli tries once more before using a short fallback. Only the final reply and the shortened question go into conversation memory when it’s enabled.
+
 ## Web search
 
 Set `BRAVE_API_KEY` in `.env` and restart the bot. To choose exactly when Changli searches, set `BRAVE_AUTO_SEARCH=false` and ask explicitly.
@@ -233,6 +237,7 @@ Changli uses ports and adapters. The application defines what it needs from What
 
 ```text
 WhatsApp event
+  ├─ Offline, pre-start, or known replay → skip before routing or saving anything
   └─ Read the sender, text, mentions, media, and quoted message
       ├─ Ordinary message → update group memory if enabled, then stop
       └─ Prefix, mention, or reply to Changli
@@ -245,7 +250,33 @@ WhatsApp event
 
 The [WhatsApp adapter](crates/infra/src/whatsapp/event.rs) turns an event into an `IncomingMessage`. The [router](crates/app/src/router.rs) recognizes commands and questions. [Message processing](crates/app/src/process_message.rs) handles ordinary group messages separately, so they can add context without starting an AI request.
 
-For AI requests, the [inbox](crates/infra/src/whatsapp/inbox.rs) remembers message IDs for about 24 hours across restarts. It can also filter repeated text from the same sender in the same chat for eight seconds. Replies to different messages count separately. The [AI handler](crates/app/src/middleware/ai_fallback.rs) formats the answer, sends it through WhatsApp, and records the reply when memory is enabled.
+For AI requests, the [inbox](crates/infra/src/whatsapp/inbox.rs) remembers message IDs for about 24 hours across restarts of the same linked device using the same database. It can also filter repeated text from the same sender in the same chat for eight seconds. Replies to different messages count separately. The [AI handler](crates/app/src/middleware/ai_fallback.rs) formats the answer, sends it through WhatsApp, and records the reply when memory is enabled.
+
+### Switching between a development machine and a server
+
+Stop the development bot before you start the server, and vice versa. Each installation keeps its own `whatsapp.db` and conversation files. Two running copies can both answer the same live message. Keep the server clock synchronized and leave the server's session database in place when replacing the executable.
+
+Changli [filters incoming messages](crates/infra/src/whatsapp/delivery.rs) before it runs commands, updates memory, or calls an AI provider. It skips the offline queue and messages sent before startup, even if nobody answered them. If you sent a question while the bot was down, send it again after `Bot terhubung` appears.
+
+WhatsApp can still sync messages and request missing content. The filter tracks up to 16,384 recent offline or unreadable message IDs by chat in memory. This catches retries that arrive with a new timestamp. For a recovery marked with a phone resend request ID (PDO), Changli only accepts the message if it saw the original failure live in this session.
+
+### Run Changli on Debian with systemd
+
+The [service file](deploy/changli.service) assumes the Linux user is `changli` and the executable is `/home/changli/deploy/changli-ai/changli`. Adjust `User`, `WorkingDirectory`, and `ExecStart` if your setup differs. Keep `.env` and the existing session in the working directory. The service user needs write access there.
+
+Stop any manually started copy. Upload `changli.service` next to the Linux executable, then run these commands on the server as the bot user with sudo access.
+
+```sh
+cd /home/changli/deploy/changli-ai
+chmod +x changli
+sudo install -m 0644 changli.service /etc/systemd/system/changli.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now changli.service
+sudo systemctl status changli.service --no-pager
+sudo journalctl -u changli.service -n 30 -f -o cat
+```
+
+Wait for `Bot terhubung`. If WhatsApp requests pairing, scan the QR code from the log in a private terminal. Press Ctrl+C to leave the log view. You can now disconnect from SSH. The service starts at boot and retries ten seconds after the process exits. To pause it for development, run `sudo systemctl stop changli`. Use `sudo systemctl start changli` to resume or `sudo systemctl restart changli` after editing `.env`.
 
 ## Development
 
@@ -268,7 +299,7 @@ cargo test --locked -p changli-infra --test web_tool_live -- --ignored
 
 ### Customize your bot
 
-- Edit [prompt.rs](crates/app/src/ai/prompt.rs) to change Changli’s personality and reply style. [address.rs](crates/app/src/ai/address.rs) controls the admin nickname `sayang`.
+- Edit [prompt.rs](crates/app/src/ai/prompt.rs) to change Changli’s personality and reply style. Keep the personal details in [identity.rs](crates/app/src/ai/identity.rs) in sync with that prompt. [address.rs](crates/app/src/ai/address.rs) controls the admin nickname `sayang`.
 - Update [owner.rs](crates/app/src/commands/owner.rs) to change what `.ai owner` displays. The owner profile stays the same when you change `ADMIN_LID`.
 - To add a command, implement [`Command`](crates/app/src/commands/traits.rs), declare the module in [mod.rs](crates/app/src/commands/mod.rs), and register it in [`build_all()`](crates/app/src/commands/registry.rs). Its metadata supplies the help text, permission, and cooldown.
 - To change how Changli searches, start with [the search decision](crates/app/src/ai/browse.rs), [the chat provider](crates/infra/src/ai/openai.rs), and [the Brave adapter](crates/infra/src/ai/brave.rs).

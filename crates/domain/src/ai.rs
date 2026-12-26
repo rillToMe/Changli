@@ -53,6 +53,7 @@ pub struct AiResponse {
 /// Input untuk vision request.
 #[derive(Debug, Clone)]
 pub struct VisionRequest {
+    pub system_prompt: String,
     pub prompt: String,
     pub base64_image: String,
     pub mime_type: String,

@@ -17,18 +17,21 @@ pub use config::Config;
 use std::sync::Arc;
 
 use anyhow::Result;
+use changli_app::ai::group::GroupContext;
 use changli_app::key_rotation::KeyRotator;
+use changli_app::ports::clock::Clock;
 use changli_app::{AccessPolicy, Services};
 
 use crate::ai::{build_http_client, OpenAiCompat, YoutubeTranscriptSource};
-use crate::persistence::{JsonMemoryRepository, JsonUsageRepository, TranscriptCache};
-use crate::whatsapp::{MediaCache, WhatsappMessaging};
+use crate::persistence::{
+    JsonGroupRepository, JsonMemoryRepository, JsonUsageRepository, TranscriptCache,
+};
+use crate::whatsapp::WhatsappMessaging;
 
 /// Semua adapter yang dirakit, siap dijalankan.
 pub struct App {
     pub config: Config,
     pub services: Arc<Services>,
-    pub media: Arc<MediaCache>,
 }
 
 /// Rakit seluruh adapter menjadi `Services`.
@@ -41,7 +44,15 @@ pub async fn build_services(config: &Config, whatsapp: Arc<dyn changli_app::port
 
     // Data dir & komponen persistence.
     logger::ensure_dir(&config.data_dir)?;
-    let memory = Arc::new(JsonMemoryRepository::new(&config.data_dir));
+    // File lama tidak menandai asal grup/DM. Simpan DM baru secara terpisah.
+    let private_dir = std::path::Path::new(&config.data_dir).join("private");
+    std::fs::create_dir_all(&private_dir)?;
+    let memory = Arc::new(JsonMemoryRepository::new(private_dir));
+    let groups_dir = std::path::Path::new(&config.data_dir).join("groups");
+    let groups = Arc::new(JsonGroupRepository::new(groups_dir));
+    let group_context = Arc::new(GroupContext::new(groups.clone()));
+    let clock = Arc::new(SystemClock::new());
+    start_group_cleanup(&group_context, groups, clock.clone());
     let usage = Arc::new(JsonUsageRepository::new(&config.data_dir));
     let transcript_cache = TranscriptCache::new(&config.data_dir)?;
 
@@ -91,6 +102,7 @@ pub async fn build_services(config: &Config, whatsapp: Arc<dyn changli_app::port
     let access = Arc::new(AccessPolicy {
         admin_id: config.admin_lid.clone(),
         allowed_group: config.allowed_group.clone(),
+        group_context_groups: config.group_context_groups.clone(),
         aliases: config.aliases(),
     });
 
@@ -100,23 +112,48 @@ pub async fn build_services(config: &Config, whatsapp: Arc<dyn changli_app::port
         summarizer,
         vision,
         memory,
+        group_context,
         usage,
         transcript,
-        clock: Arc::new(SystemClock::new()),
+        clock,
         cooldowns: Arc::new(changli_app::cooldown::CooldownTracker::new()),
         access,
     })
 }
 
+/// Sapu juga grup yang sepi saat startup dan tiap 15 menit. Pemeriksaan TTL
+/// pada setiap akses tetap berlaku walaupun tugas ini belum berjalan.
+fn start_group_cleanup(
+    context: &Arc<GroupContext>,
+    repo: Arc<JsonGroupRepository>,
+    clock: Arc<dyn Clock>,
+) {
+    let weak = Arc::downgrade(context);
+    tokio::spawn(async move {
+        while let Some(context) = weak.upgrade() {
+            match repo.stored_groups().await {
+                Ok(groups) => {
+                    for chat in groups {
+                        if let Err(err) = context.expire(&chat, clock.now_millis()).await {
+                            tracing::warn!("Gagal membersihkan konteks grup: {err}");
+                        }
+                    }
+                }
+                Err(err) => tracing::warn!("Gagal memindai penyimpanan grup: {err}"),
+            }
+            drop(context);
+            tokio::time::sleep(std::time::Duration::from_secs(15 * 60)).await;
+        }
+    });
+}
+
 /// Bangun `MessagingPort` dari client WhatsApp yang sudah jadi.
 pub fn build_messaging(
     client: Arc<whatsapp_rust::prelude::Client>,
-    media: Arc<MediaCache>,
     store: whatsapp_rust::prelude::SqliteStore,
 ) -> Arc<dyn changli_app::ports::messaging::MessagingPort> {
     Arc::new(WhatsappMessaging::new(
         client,
-        media,
         build_http_client(),
         store,
     ))

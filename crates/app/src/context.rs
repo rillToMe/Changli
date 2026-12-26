@@ -8,11 +8,12 @@ use std::sync::Arc;
 
 use changli_domain::{ChatId, ParticipantId, QuotedImage};
 
+use crate::ai::group::GroupContext;
 use crate::cooldown::CooldownTracker;
 use crate::ports::{
     ai::{ChatProvider, VisionProvider},
     clock::Clock,
-    messaging::MessagingPort,
+    messaging::{IncomingMessagePort, MessagingPort},
     repositories::{MemoryRepository, UsageRepository},
     transcript::TranscriptSource,
 };
@@ -30,6 +31,8 @@ pub struct AccessPolicy {
     pub admin_id: Option<String>,
     /// Daftar ID grup dari `ALLOWED_GROUP`, dipisahkan dengan koma.
     pub allowed_group: Option<String>,
+    /// Bila diisi, batasi konteks ke sebagian grup dalam ALLOWED_GROUP.
+    pub group_context_groups: Option<String>,
     /// Alias prefix yang dikenali, mis. `[".ai", ".changli", ".ch"]`.
     pub aliases: Vec<String>,
 }
@@ -46,6 +49,13 @@ impl AccessPolicy {
             return false;
         };
         let admin = normalize_identity(admin);
+        if !admin.split_once('@').is_some_and(|(user, server)| {
+            !user.is_empty()
+                && user.bytes().all(|b| b.is_ascii_digit())
+                && matches!(server, "lid" | "s.whatsapp.net")
+        }) {
+            return false;
+        }
         std::iter::once(sender)
             .chain(aliases.iter().map(ParticipantId::as_str))
             .any(|candidate| normalize_identity(candidate) == admin)
@@ -58,6 +68,33 @@ impl AccessPolicy {
                 .map(str::trim)
                 .any(|id| !id.is_empty() && id == chat)
         })
+    }
+
+    pub fn group_context_enabled(&self, chat: &ChatId) -> bool {
+        chat.is_group()
+            && self.is_allowed_group(chat.as_str())
+            && self
+                .group_context_groups
+                .as_deref()
+                .is_none_or(|groups| groups.split(',').any(|id| id.trim() == chat.as_str()))
+    }
+
+    /// Gunakan satu kunci lokal antarperangkat. Jangan kirim kunci ini ke model.
+    pub(crate) fn account_key(
+        &self,
+        sender: &ParticipantId,
+        aliases: &[ParticipantId],
+    ) -> ParticipantId {
+        if let Some(admin) = &self.admin_id
+            && self.is_admin(sender.as_str(), aliases)
+        {
+            return ParticipantId::new(normalize_identity(admin));
+        }
+        let id = std::iter::once(sender)
+            .chain(aliases)
+            .find(|id| id.as_str().ends_with("@lid"))
+            .unwrap_or(sender);
+        ParticipantId::new(normalize_identity(id.as_str()))
     }
 }
 
@@ -88,6 +125,7 @@ pub struct Services {
     pub summarizer: Arc<dyn ChatProvider>,
     pub vision: Arc<dyn VisionProvider>,
     pub memory: Arc<dyn MemoryRepository>,
+    pub group_context: Arc<GroupContext>,
     pub usage: Arc<dyn UsageRepository>,
     pub transcript: Arc<dyn TranscriptSource>,
     pub clock: Arc<dyn Clock>,
@@ -99,12 +137,16 @@ pub struct Services {
 #[derive(Clone)]
 pub struct CommandContext {
     pub services: Services,
+    pub incoming: Arc<dyn IncomingMessagePort>,
     pub prefix: String,
     pub chat: ChatId,
     pub sender: ParticipantId,
+    pub sender_name: Option<String>,
     /// Bentuk identitas lain dari pengirim (LID ↔ PN), diisi adapter.
     pub sender_aliases: Vec<ParticipantId>,
     pub message_id: String,
+    pub timestamp_ms: i64,
+    pub view_once: bool,
     pub command_name: Option<String>,
     pub args: Vec<String>,
     pub prompt: String,
@@ -117,6 +159,12 @@ pub struct CommandContext {
 }
 
 impl CommandContext {
+    pub(crate) fn account_key(&self) -> ParticipantId {
+        self.services
+            .access
+            .account_key(&self.sender, &self.sender_aliases)
+    }
+
     pub fn is_group(&self) -> bool {
         self.is_group
     }
@@ -157,6 +205,57 @@ mod tests {
         policy.allowed_group = Some("123@g.us".into());
         assert!(policy.is_allowed_group("123@g.us"));
         assert!(!policy.is_allowed_group("456@g.us"));
+    }
+
+    #[test]
+    fn context_must_be_enabled_and_the_group_must_be_allowed() {
+        let mut access = AccessPolicy {
+            allowed_group: Some("1@g.us,2@g.us".into()),
+            group_context_groups: Some(" 1@g.us, 3@g.us".into()),
+            ..Default::default()
+        };
+        assert!(access.group_context_enabled(&ChatId::new("1@g.us")));
+        for id in ["2@g.us", "3@g.us", "1@lid"] {
+            assert!(!access.group_context_enabled(&ChatId::new(id)));
+        }
+        access.group_context_groups = Some("off".into());
+        assert!(!access.group_context_enabled(&ChatId::new("1@g.us")));
+    }
+
+    #[test]
+    fn devices_and_account_aliases_share_the_same_local_key() {
+        let policy = AccessPolicy {
+            admin_id: Some("15550000001@s.whatsapp.net".into()),
+            ..Default::default()
+        };
+        let phone = ParticipantId::new("15550000001@s.whatsapp.net");
+        assert_eq!(
+            policy.account_key(
+                &ParticipantId::new("111:7@lid"),
+                std::slice::from_ref(&phone)
+            ),
+            phone
+        );
+        let other = ParticipantId::new("222@lid");
+        assert_eq!(
+            policy.account_key(
+                &ParticipantId::new("15550000002@s.whatsapp.net"),
+                &aliases(&["222:2@lid"])
+            ),
+            other
+        );
+        assert!(!policy.is_admin("15550000001@lid", &[]));
+    }
+
+    #[test]
+    fn invalid_account_config_never_matches_a_display_name_or_empty_sender() {
+        for admin in ["Adit", "", "Rahmat@lid", "123@g.us"] {
+            let access = AccessPolicy {
+                admin_id: Some(admin.into()),
+                ..Default::default()
+            };
+            assert!(!access.is_admin(admin, &[]));
+        }
     }
 
     #[test]

@@ -26,21 +26,14 @@ impl Drop for TypingGuard {
     }
 }
 
-/// Attachment gambar yang perlu di-download dari pesan.
-#[derive(Debug, Clone)]
-pub struct ImageRef {
-    pub mimetype: String,
-    /// Opaque handle untuk adapter mengambil kembali media (mis. proto message).
-    pub handle: MediaHandle,
-}
+/// Operasi yang terikat pada satu pesan masuk selama pemrosesan.
+#[async_trait]
+pub trait IncomingMessagePort: Send + Sync {
+    /// Kutip pesan ini dan sebut pengirimnya jika di grup.
+    async fn reply_to_sender(&self, text: &str) -> anyhow::Result<SentMessage>;
 
-/// Handle opaque menuju media yang bisa di-download adapter.
-#[derive(Debug, Clone)]
-pub enum MediaHandle {
-    /// Media ada pada pesan ini sendiri.
-    Direct { message_id: String },
-    /// Media ada pada pesan yang di-quote.
-    Quoted { message_id: String },
+    /// Utamakan gambar pada pesan ini, lalu gambar dalam kutipannya.
+    async fn download_image_base64(&self) -> anyhow::Result<String>;
 }
 
 /// Kontrak penerimaan dan pengiriman pesan.
@@ -77,9 +70,6 @@ pub trait MessagingPort: Send + Sync {
 
     /// Indikator mengetik bersifat opsional dan tidak boleh menghambat balasan.
     fn start_typing(&self, chat: &ChatId) -> TypingGuard;
-
-    /// Download media gambar sebagai base64.
-    async fn download_image_base64(&self, handle: &MediaHandle) -> anyhow::Result<String>;
 
     /// Kirim pesan dengan external ad reply (thumbnail + link).
     async fn send_external_ad(

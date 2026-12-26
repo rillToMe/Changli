@@ -19,7 +19,7 @@ struct ActiveDevice {
 }
 
 pub(super) async fn open_store(path: &str, start: SessionStart) -> Result<SqliteStore> {
-    let store = SqliteStore::new(path)
+    let store = SqliteStore::open(path)
         .await
         .context("gagal membuka SESSION_DB")?;
     let active = store
@@ -67,28 +67,27 @@ pub(super) async fn open_store(path: &str, start: SessionStart) -> Result<Sqlite
         .context("gagal memilih sesi WhatsApp")?;
 
     // Database lama memakai perangkat bawaan sampai logout pertama.
-    match active {
-        None => Ok(store),
-        Some(active) => SqliteStore::new_for_device(path, active.device_id)
-            .await
-            .context("gagal membuka sesi WhatsApp"),
-    }
+    Ok(match active {
+        None => store,
+        Some(active) => store.database().store(active.device_id),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use whatsapp_rust::prelude::{Bot, Jid};
+    use whatsapp_rust::store::DeviceStore;
 
     #[tokio::test]
     async fn pairing_uses_a_fresh_device_and_restart_resumes_it() -> Result<()> {
         let path = "file:changli_pairing_test?mode=memory&cache=shared";
         // Simulasi database dari versi sebelum ada tabel changli_session.
-        let legacy = SqliteStore::new(path).await?;
-        let old_id = legacy.create_new_device().await?;
-        let mut old = legacy.load_device_data_for_device(old_id).await?.unwrap();
+        let legacy = SqliteStore::open(path).await?;
+        let old_id = legacy.create().await?;
+        let mut old = legacy.load().await?.unwrap();
         old.pn = Some(Jid::pn("15550100001"));
-        legacy.save_device_data_for_device(old_id, &old).await?;
+        legacy.save(&old).await?;
         let resumed = open_store(path, SessionStart::Resume).await?;
         assert_eq!(resumed.device_id(), old_id);
 
@@ -97,11 +96,11 @@ mod tests {
         assert_ne!(new_id, old_id);
         let bot = Bot::builder().with_backend(fresh.clone()).build().await?;
         assert!(bot.client().pn().is_none());
-        assert!(legacy.device_exists(old_id).await?);
+        assert!(legacy.exists().await?);
 
-        let mut paired = fresh.load_device_data_for_device(new_id).await?.unwrap();
+        let mut paired = fresh.load().await?.unwrap();
         paired.pn = Some(Jid::pn("15550100002"));
-        fresh.save_device_data_for_device(new_id, &paired).await?;
+        fresh.save(&paired).await?;
         let restarted = open_store(path, SessionStart::Resume).await?;
         let bot = Bot::builder().with_backend(restarted).build().await?;
         assert_eq!(bot.client().pn(), paired.pn);

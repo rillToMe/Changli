@@ -24,6 +24,7 @@ pub struct Config {
     pub log_level: String,
     pub admin_lid: Option<String>,
     pub allowed_group: Option<String>,
+    pub group_context_groups: Option<String>,
 
     /// Base URL gateway AI (OpenAI-compatible), mis. `https://api.xkiro.com/v1`.
     pub ai_base_url: String,
@@ -72,6 +73,7 @@ impl Config {
             log_level: get("LOG_LEVEL").unwrap_or_else(|| "info".to_string()),
             admin_lid: get("ADMIN_LID"),
             allowed_group: get("ALLOWED_GROUP"),
+            group_context_groups: get("GROUP_CONTEXT_GROUPS"),
 
             ai_base_url,
             ai_api_keys,

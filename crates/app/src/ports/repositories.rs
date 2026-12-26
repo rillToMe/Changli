@@ -1,7 +1,17 @@
 //! Port untuk repositories (memory & usage).
 
 use async_trait::async_trait;
-use changli_domain::{ParticipantId, TokenUsage, UserMemory};
+use changli_domain::{ChatId, ParticipantId, TokenUsage, UserMemory};
+
+use crate::ai::group::GroupMemory;
+
+/// Riwayat dan ringkasan satu grup, terpisah dari memori chat pribadi.
+#[async_trait]
+pub trait GroupMemoryRepository: Send + Sync {
+    async fn load(&self, chat: &ChatId) -> anyhow::Result<GroupMemory>;
+    async fn save(&self, chat: &ChatId, memory: &GroupMemory) -> anyhow::Result<()>;
+    async fn clear(&self, chat: &ChatId) -> anyhow::Result<()>;
+}
 
 /// Repository memory percakapan per user.
 #[async_trait]

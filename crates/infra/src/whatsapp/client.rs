@@ -16,7 +16,6 @@ use whatsapp_rust::types::events::ConnectFailureReason;
 
 use crate::config::Config;
 use crate::whatsapp::event::handle_message;
-use crate::whatsapp::media::MediaCache;
 use crate::whatsapp::session::{SessionStart, open_store};
 
 /// Render QR payload ke terminal.
@@ -39,13 +38,11 @@ fn render_qr(code: &str) {
 }
 
 async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Services>)> {
-    let media = Arc::new(MediaCache::new());
     // Services memiliki Client. Referensi lemah memutus siklus lewat handler
     // sehingga client lama bisa dilepas saat pairing ulang.
     let services_slot: Arc<OnceLock<Weak<Services>>> = Arc::new(OnceLock::new());
 
     let slot_for_handler = services_slot.clone();
-    let media_for_handler = media.clone();
 
     let bot = Bot::builder()
         .with_backend(store.clone())
@@ -83,7 +80,6 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
         })
         .on_message(move |ctx| {
             let slot = slot_for_handler.clone();
-            let media = media_for_handler.clone();
             async move {
                 // Diagnostik: catat SEMUA pesan yang sampai ke adapter sebelum
                 // filter apa pun, supaya kelihatan apakah event handler menyala.
@@ -101,7 +97,7 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
                     tracing::warn!("services belum siap, pesan diabaikan");
                     return;
                 };
-                handle_message(ctx, services, media).await;
+                handle_message(ctx, services).await;
             }
         })
         .build()
@@ -110,7 +106,7 @@ async fn build_bot(config: &Config, store: SqliteStore) -> Result<(Bot, Arc<Serv
 
     // Rakit messaging + services dari client yang sudah jadi.
     let client = bot.client();
-    let messaging = crate::build_messaging(client, media.clone(), store);
+    let messaging = crate::build_messaging(client, store);
     let services = Arc::new(crate::build_services(config, messaging).await?);
     services_slot
         .set(Arc::downgrade(&services))
@@ -156,10 +152,18 @@ pub async fn run(config: Config) -> Result<()> {
             biased;
             _ = &mut shutdown => {
                 tracing::info!("Menerima sinyal shutdown, menutup...");
-                handle.shutdown().await;
+                handle.shutdown().await.into_result().context("shutdown WhatsApp tidak tuntas")?;
                 return Ok(());
             }
-            _ = &mut handle => client.disconnect().await,
+            outcome = &mut handle => {
+                let report = client.shutdown().await;
+                if !report.is_clean() {
+                    tracing::warn!("Penutupan sesi WhatsApp tidak tuntas");
+                }
+                if !matches!(outcome, BotRunOutcome::Completed(_)) {
+                    anyhow::bail!("loop WhatsApp terhenti tanpa hasil: {outcome:?}");
+                }
+            }
         }
 
         let event = logout.try_recv().ok();
@@ -177,12 +181,12 @@ mod tests {
     use whatsapp_rust::types::events::LoggedOut;
 
     fn logout(code: i32, on_connect: bool) -> Event {
-        Event::LoggedOut(
+        Event::LoggedOut(Box::new(
             LoggedOut::builder()
                 .on_connect(on_connect)
                 .reason(ConnectFailureReason::from(code))
                 .build(),
-        )
+        ))
     }
 
     #[test]

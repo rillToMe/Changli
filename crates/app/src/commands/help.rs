@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use changli_domain::{CommandMeta, Permission};
 
+use crate::ai::group::{HOURS, LIMIT};
 use crate::commands::registry::all_metas;
 use crate::commands::traits::Command;
 use crate::context::CommandContext;
@@ -46,10 +47,15 @@ impl Command for HelpCommand {
         } else {
             "Tandai akun bot atau awali pertanyaan dengan @nama, misalnya @Changli halo."
         };
-        let help = format!(
+        let mut help = format!(
             "📖 Available Commands:\n\n{list}\n\n💬 Mau tanya AI? {tip}\n\n\
              Untuk lanjut ngobrol, pilih *Balas* pada pesan Changli dan tulis pertanyaanmu tanpa @ atau {prefix}."
         );
+        if ctx.services.access.group_context_enabled(&ctx.chat) {
+            help.push_str(&format!(
+                "\n\nChangli menyimpan konteks grup ini di perangkat bot selama {HOURS} jam, termasuk pesan tanpa mention. Saat kamu memanggil AI, penyedia AI menerima hingga {LIMIT} pesan terbaru, ringkasan topik lama, dan percakapanmu dengan Changli di grup ini."
+            ));
+        }
         ctx.services.messaging.send_text(&ctx.chat, &help).await?;
         Ok(())
     }

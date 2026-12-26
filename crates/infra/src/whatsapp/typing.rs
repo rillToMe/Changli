@@ -7,7 +7,7 @@ use std::time::Duration;
 use changli_app::ports::messaging::TypingGuard;
 use tokio::sync::watch;
 use tokio::time::timeout;
-use whatsapp_rust::{ChatStateError, ChatStateType, Jid};
+use whatsapp_rust::{ChatActivity, ChatStateError, Jid};
 
 const REFRESH: Duration = Duration::from_secs(4);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -21,7 +21,7 @@ impl TypingIndicators {
     pub(super) fn start<Fut>(
         &self,
         chat: Jid,
-        send: impl Fn(Jid, ChatStateType) -> Fut + Send + 'static,
+        send: impl Fn(Jid, ChatActivity) -> Fut + Send + 'static,
     ) -> TypingGuard
     where
         Fut: Future<Output = Result<(), ChatStateError>> + Send + 'static,
@@ -45,7 +45,7 @@ impl TypingIndicators {
         self,
         chat: Jid,
         mut active: watch::Receiver<usize>,
-        send: impl Fn(Jid, ChatStateType) -> Fut,
+        send: impl Fn(Jid, ChatActivity) -> Fut,
     ) where
         Fut: Future<Output = Result<(), ChatStateError>>,
     {
@@ -58,9 +58,9 @@ impl TypingIndicators {
             let typing = *active.borrow_and_update() > 0;
             if typing || was_typing {
                 let state = if typing {
-                    ChatStateType::Composing
+                    ChatActivity::Typing
                 } else {
-                    ChatStateType::Paused
+                    ChatActivity::Idle
                 };
                 match timeout(SEND_TIMEOUT, send(chat.clone(), state)).await {
                     Ok(Ok(())) => {}
@@ -70,7 +70,7 @@ impl TypingIndicators {
             }
             was_typing = typing;
             if !typing {
-                // Permintaan baru bisa masuk saat pengiriman Paused berlangsung.
+                // Permintaan baru bisa masuk saat pengiriman Idle berlangsung.
                 let mut chats = self.chats.lock().unwrap_or_else(|err| err.into_inner());
                 if *active.borrow() == 0 {
                     chats.remove(&chat);
@@ -84,9 +84,9 @@ impl TypingIndicators {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use whatsapp_rust::ChatStateType::{Composing, Paused};
+    use whatsapp_rust::ChatActivity::{Idle, Typing};
 
-    type States = watch::Receiver<Option<ChatStateType>>;
+    type States = watch::Receiver<Option<ChatActivity>>;
 
     fn observe(indicators: &TypingIndicators, chat: &str) -> (TypingGuard, States) {
         let chat: Jid = chat.parse().unwrap();
@@ -99,7 +99,7 @@ mod tests {
         (guard, rx)
     }
 
-    async fn next(rx: &mut States) -> ChatStateType {
+    async fn next(rx: &mut States) -> ChatActivity {
         timeout(REFRESH + Duration::from_secs(2), rx.changed())
             .await
             .expect("status tidak diperbarui")
@@ -111,10 +111,10 @@ mod tests {
     async fn typing_refreshes_until_the_answer_is_ready() {
         let indicators = TypingIndicators::default();
         let (guard, mut states) = observe(&indicators, "123@lid");
-        assert_eq!(next(&mut states).await, Composing);
-        assert_eq!(next(&mut states).await, Composing);
+        assert_eq!(next(&mut states).await, Typing);
+        assert_eq!(next(&mut states).await, Typing);
         drop(guard);
-        assert_eq!(next(&mut states).await, Paused);
+        assert_eq!(next(&mut states).await, Idle);
         assert!(indicators.chats.lock().unwrap().is_empty());
     }
 
@@ -124,14 +124,14 @@ mod tests {
         let (first, mut group) = observe(&indicators, "100@g.us");
         let (second, _) = observe(&indicators, "100@g.us");
         let (dm, mut private) = observe(&indicators, "123@lid");
-        assert_eq!(next(&mut group).await, Composing);
-        assert_eq!(next(&mut private).await, Composing);
+        assert_eq!(next(&mut group).await, Typing);
+        assert_eq!(next(&mut private).await, Typing);
         drop(first);
         drop(dm);
-        assert_eq!(next(&mut group).await, Composing);
-        assert_eq!(next(&mut private).await, Paused);
+        assert_eq!(next(&mut group).await, Typing);
+        assert_eq!(next(&mut private).await, Idle);
         drop(second);
-        assert_eq!(next(&mut group).await, Paused);
+        assert_eq!(next(&mut group).await, Idle);
         assert!(indicators.chats.lock().unwrap().is_empty());
     }
 
@@ -143,9 +143,9 @@ mod tests {
             tx.send(Some(state)).unwrap();
             std::future::ready(Err(whatsapp_rust::ClientError::NotConnected.into()))
         });
-        assert_eq!(next(&mut states).await, Composing);
+        assert_eq!(next(&mut states).await, Typing);
         drop(guard);
-        assert_eq!(next(&mut states).await, Paused);
+        assert_eq!(next(&mut states).await, Idle);
         assert!(indicators.chats.lock().unwrap().is_empty());
     }
 

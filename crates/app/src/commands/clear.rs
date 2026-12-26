@@ -19,16 +19,22 @@ impl Command for ClearCommand {
             name: "clear",
             permission: Permission::Admin,
             cooldown_ms: 10000,
-            description: "Hapus memory percakapan AI kamu",
+            description: "Hapus konteks grup ini atau memori chat pribadi saat di DM",
             usage: ".ai clear",
         }
     }
 
     async fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
-        ctx.services.memory.clear(&ctx.sender).await?;
+        let confirmation = if ctx.is_group {
+            ctx.services.group_context.clear(&ctx.chat).await?;
+            "Konteks grup ini sudah dihapus."
+        } else {
+            ctx.services.memory.clear(&ctx.account_key()).await?;
+            "Memori chat pribadi sudah dihapus."
+        };
         ctx.services
             .messaging
-            .send_text(&ctx.chat, "Memory cleared 😌")
+            .send_text(&ctx.chat, confirmation)
             .await?;
         Ok(())
     }

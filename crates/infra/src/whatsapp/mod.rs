@@ -10,5 +10,4 @@ mod session;
 mod typing;
 
 pub use client::run;
-pub use media::MediaCache;
 pub use messaging::WhatsappMessaging;

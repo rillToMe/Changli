@@ -5,19 +5,20 @@
 //! - Teks → chat provider dengan context + memory.
 
 use async_trait::async_trait;
-use changli_domain::{ChatMessage, MemoryEntry, Role, TokenUsage, VisionRequest};
+use changli_domain::{ChatMessage, MemoryEntry, Role, UserMemory, VisionRequest};
 
 use super::traits::{Flow, Middleware};
-use crate::ai::context::build_context;
+use crate::ai::address::{address_reply, identity_reply};
+use crate::ai::context::{build_context, whatsapp_prompt};
 use crate::ai::format::format_reply;
-use crate::ai::prompt::{COMPRESS_PROMPT, WHATSAPP_FORMAT};
+use crate::ai::prompt::{COMPRESS_PROMPT, WHATSAPP_FORMAT, WHATSAPP_SENDER};
 use crate::context::CommandContext;
-use crate::ports::messaging::MediaHandle;
 
 /// Ambang jumlah pesan sebelum memory dikompresi.
 const COMPRESS_THRESHOLD: usize = 20;
 /// Jumlah pesan lama yang diringkas.
 const COMPRESS_BATCH: usize = 15;
+const PROVIDER_ERROR: &str = "Hm… sepertinya ada gangguan pada AI engine. Coba lagi nanti.";
 
 pub struct AiFallbackMiddleware;
 
@@ -47,145 +48,99 @@ impl Middleware for AiFallbackMiddleware {
             return Ok(Flow::Stop);
         }
 
-        if ctx.has_image {
-            self.handle_image(ctx).await?;
-        } else {
-            self.handle_text(ctx).await?;
-        }
+        self.respond(ctx).await?;
         Ok(Flow::Stop)
     }
 }
 
 impl AiFallbackMiddleware {
-    fn prompt_with_quote(ctx: &CommandContext) -> String {
-        match &ctx.quoted_text {
-            Some(quoted) => format!("[Pesan yang di-reply: \"{quoted}\"]\n\n{}", ctx.prompt),
-            None => ctx.prompt.clone(),
-        }
-    }
-
-    async fn send_reply(ctx: &CommandContext, text: &str) -> anyhow::Result<String> {
-        let reply = format_reply(text);
-        let sent = ctx.services.messaging.send_text(&ctx.chat, &reply).await?;
-        tracing::info!(id = %ctx.message_id, reply_id = %sent.id, "balasan AI terkirim");
-        Ok(reply)
-    }
-
-    async fn handle_image(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+    async fn respond(&self, ctx: &CommandContext) -> anyhow::Result<()> {
         let svc = &ctx.services;
-
-        svc.messaging
-            .send_text(&ctx.chat, "Sedang menganalisis gambar… ⏳")
-            .await?;
-
-        let typing = svc.messaging.start_typing(&ctx.chat);
-        let message_id = ctx.message_id.clone();
-        let (handle, mime_type) = match &ctx.quoted_image {
-            Some(image) => (MediaHandle::Quoted { message_id }, image.mimetype.clone()),
-            None => (MediaHandle::Direct { message_id }, "image/jpeg".to_string()),
+        let group = svc.group_context.begin_turn(ctx).await;
+        let prompt = whatsapp_prompt(
+            ctx.sender_name.as_deref(),
+            ctx.is_group,
+            ctx.is_admin,
+            group.as_ref().map(|turn| &turn.context),
+            ctx.quoted_text.as_deref(),
+            &ctx.prompt,
+        );
+        // Memori DM tetap terpisah dari konteks grup, termasuk untuk vision.
+        let private_key = (!ctx.is_group && !ctx.view_once).then(|| ctx.account_key());
+        let mut memory = match &private_key {
+            Some(key) => svc.memory.load(key).await?,
+            None => UserMemory::new(),
         };
-        let base64 = svc.messaging.download_image_base64(&handle).await?;
-
-        let request = VisionRequest {
-            prompt: format!("{}\n\n{WHATSAPP_FORMAT}", Self::prompt_with_quote(ctx)),
-            base64_image: base64,
-            mime_type,
-        };
-
-        match svc.vision.analyze_image(&request).await {
-            Ok(result) => {
-                let reply = Self::send_reply(ctx, &result.text).await?;
-                drop(typing);
-                self.record(
-                    ctx,
-                    &format!("[Kirim gambar] {}", ctx.prompt),
-                    &reply,
-                    result.usage,
-                )
+        let now = svc.clock.now_millis();
+        if ctx.has_image {
+            svc.messaging
+                .send_text(&ctx.chat, "Sedang menganalisis gambar… ⏳")
                 .await?;
-            }
-            Err(err) => {
-                tracing::error!("vision error: {err:#}");
-                svc.messaging
-                    .send_text(
-                        &ctx.chat,
-                        "Hm… sepertinya ada gangguan pada AI engine. Coba lagi nanti.",
-                    )
-                    .await?;
-            }
         }
-        Ok(())
-    }
-
-    async fn handle_text(&self, ctx: &CommandContext) -> anyhow::Result<()> {
-        let svc = &ctx.services;
         let typing = svc.messaging.start_typing(&ctx.chat);
-
-        let full_prompt = Self::prompt_with_quote(ctx);
-
-        let mut memory = svc.memory.load(&ctx.sender).await?;
-        let now = svc.clock.now_millis();
-        let messages = build_context(&memory, &full_prompt, now, &svc.clock.today());
-
-        let result = match svc.chat.chat(&messages).await {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::error!("chat error: {err:#}");
-                svc.messaging
-                    .send_text(
-                        &ctx.chat,
-                        "Hm… sepertinya ada gangguan pada AI engine. Coba lagi nanti.",
-                    )
-                    .await?;
-                return Ok(());
+        let (answer, usage) = if !ctx.has_image
+            && let Some(reply) = identity_reply(ctx.is_admin, &ctx.prompt)
+        {
+            (reply.to_owned(), None)
+        } else {
+            let response = if ctx.has_image {
+                let request = VisionRequest {
+                    prompt: format!("{prompt}\n\n{WHATSAPP_SENDER}\n{WHATSAPP_FORMAT}"),
+                    base64_image: ctx.incoming.download_image_base64().await?,
+                    mime_type: ctx
+                        .quoted_image
+                        .as_ref()
+                        .map(|image| image.mimetype.clone())
+                        .unwrap_or_else(|| "image/jpeg".into()),
+                };
+                svc.vision.analyze_image(&request).await
+            } else {
+                let messages = build_context(&memory, &prompt, now, &svc.clock.today());
+                svc.chat.chat(&messages).await
+            };
+            match response {
+                Ok(result) => (result.text, Some(result.usage)),
+                Err(err) => {
+                    tracing::error!(vision = ctx.has_image, "AI error: {err:#}");
+                    ctx.incoming.reply_to_sender(PROVIDER_ERROR).await?;
+                    return Ok(());
+                }
             }
         };
 
-        let reply = Self::send_reply(ctx, &result.text).await?;
+        let reply = format_reply(&answer);
+        let addressed = address_reply(ctx.is_admin, &reply);
+        let sent = ctx.incoming.reply_to_sender(&addressed).await?;
         drop(typing);
+        tracing::info!(id = %ctx.message_id, reply_id = %sent.id, "balasan AI terkirim");
 
-        // Update memory: prompt user + balasan assistant.
-        memory.messages.push(MemoryEntry {
-            role: Role::User,
-            content: ctx.prompt.clone(),
-            time: now,
-        });
-        memory.messages.push(MemoryEntry {
-            role: Role::Assistant,
-            content: reply,
-            time: now,
-        });
-
-        // Kompresi memory bila sudah menumpuk.
-        self.maybe_compress(ctx, &mut memory).await?;
-        svc.memory.save(&ctx.sender, &memory).await?;
-        svc.usage.log(&ctx.sender, result.usage).await?;
-
-        Ok(())
-    }
-
-    async fn record(
-        &self,
-        ctx: &CommandContext,
-        user_text: &str,
-        assistant_text: &str,
-        usage: TokenUsage,
-    ) -> anyhow::Result<()> {
-        let svc = &ctx.services;
-        let now = svc.clock.now_millis();
-        let mut memory = svc.memory.load(&ctx.sender).await?;
-        memory.messages.push(MemoryEntry {
-            role: Role::User,
-            content: user_text.to_string(),
-            time: now,
-        });
-        memory.messages.push(MemoryEntry {
-            role: Role::Assistant,
-            content: assistant_text.to_string(),
-            time: now,
-        });
-        svc.memory.save(&ctx.sender, &memory).await?;
-        svc.usage.log(&ctx.sender, usage).await?;
+        if let Some(turn) = group {
+            // Jangan ajarkan sapaan pribadi ke anggota lain dari riwayat balasan bot.
+            let body = if ctx.is_admin { &reply[..] } else { &addressed };
+            svc.group_context
+                .record_reply(ctx, turn, sent.id, body)
+                .await;
+        } else if let Some(key) = private_key {
+            memory.messages.push(MemoryEntry {
+                role: Role::User,
+                content: if ctx.has_image {
+                    format!("[Kirim gambar] {}", ctx.prompt)
+                } else {
+                    ctx.prompt.clone()
+                },
+                time: now,
+            });
+            memory.messages.push(MemoryEntry {
+                role: Role::Assistant,
+                content: reply,
+                time: now,
+            });
+            self.maybe_compress(ctx, &mut memory).await?;
+            svc.memory.save(&key, &memory).await?;
+        }
+        if let Some(usage) = usage {
+            svc.usage.log(&ctx.sender, usage).await?;
+        }
         Ok(())
     }
 

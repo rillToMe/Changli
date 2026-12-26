@@ -13,6 +13,7 @@ pub struct MessageContent {
     /// Pengguna membalas pesan akun bot di percakapan ini.
     pub replies_to_bot: bool,
     pub has_image: bool,
+    pub view_once: bool,
     pub quoted_message_id: Option<String>,
     pub quoted_text: Option<String>,
     pub quoted_image: Option<QuotedImage>,
@@ -38,8 +39,12 @@ pub struct QuotedImage {
 #[derive(Debug, Clone)]
 pub struct IncomingMessage {
     pub id: String,
+    /// Waktu kirim dari WhatsApp, agar pesan lama saat reconnect tidak dianggap baru.
+    pub timestamp_ms: i64,
     pub chat: ChatId,
     pub sender: ParticipantId,
+    /// Nama tampilan pengirim saat ini, hanya untuk konteks percakapan.
+    pub sender_name: Option<String>,
     /// Bentuk identitas lain dari pengirim yang sama (LID ↔ PN).
     ///
     /// WhatsApp bisa mengalamatkan pengirim sebagai LID (`…@lid`) sementara

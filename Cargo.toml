@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "UNLICENSED"
 
 [workspace.dependencies]
@@ -29,20 +29,10 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 base64 = "0.22"
 regex = "1"
 dashmap = "6"
-diesel = { version = "2.3", default-features = false, features = ["sqlite"] }
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 qrcode = "0.14"
 dotenvy = "0.15"
-# CATATAN: default whatsapp-rust mengaktifkan fitur `simd` yang memerlukan
-# nightly (`#![feature(portable_simd)]`). Kita di stable, jadi simd dimatikan
-# dan hanya fitur yang dipakai yang diaktifkan secara eksplisit.
-whatsapp-rust = { version = "0.7", default-features = false, features = [
-    "sqlite-storage",
-    "tokio-transport",
-    "tokio-runtime",
-    "tokio-native",
-    "ureq-client",
-    "signal",
-] }
+whatsapp-rust = "0.9"
 
 [package]
 name = "changli"

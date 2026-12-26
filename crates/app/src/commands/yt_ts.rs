@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use changli_domain::{ChatMessage, CommandMeta, Permission, VideoId};
 
+use crate::ai::address::address_reply;
 use crate::ai::prompt::YOUTUBE_SUMMARY_PROMPT;
 use crate::commands::traits::Command;
 use crate::context::CommandContext;
@@ -115,9 +116,9 @@ impl Command for YtTsCommand {
         };
 
         let clean = clean_markdown(&result.text);
-        ctx.services
-            .messaging
-            .reply_text(&ctx.chat, &wait.id, &format!("📝 Ringkasan Video\n\n{clean}"))
+        let summary = format!("📝 Ringkasan Video\n\n{clean}");
+        ctx.incoming
+            .reply_to_sender(&address_reply(ctx.is_admin, &summary))
             .await?;
         Ok(())
     }

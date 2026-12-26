@@ -6,11 +6,14 @@
 //! 3. Route → command + args atau prompt AI.
 //! 4. Jalankan pipeline middleware.
 
+use std::sync::Arc;
+
 use changli_domain::IncomingMessage;
 
 use crate::commands;
 use crate::context::{CommandContext, Services};
 use crate::middleware;
+use crate::ports::messaging::IncomingMessagePort;
 use crate::router;
 
 fn route_incoming(message: &IncomingMessage, aliases: &[String]) -> Option<router::Routed> {
@@ -31,13 +34,23 @@ fn route_incoming(message: &IncomingMessage, aliases: &[String]) -> Option<route
 }
 
 /// Proses satu pesan masuk. Akses chat pribadi dan grup diperiksa oleh middleware.
-pub async fn process_message(message: &IncomingMessage, services: &Services) -> anyhow::Result<()> {
+pub async fn process_message(
+    message: &IncomingMessage,
+    services: &Services,
+    incoming: Arc<dyn IncomingMessagePort>,
+) -> anyhow::Result<()> {
     let Some(routed) = route_incoming(message, &services.access.aliases) else {
+        // Pasif saja. Tidak mengirim balasan, memicu AI, atau menjalankan command.
+        services
+            .group_context
+            .observe(message, &services.access, services.clock.now_millis())
+            .await;
         return Ok(());
     };
 
     let ctx = CommandContext {
         services: services.clone(),
+        incoming,
         prefix: services
             .access
             .aliases
@@ -46,8 +59,11 @@ pub async fn process_message(message: &IncomingMessage, services: &Services) -> 
             .unwrap_or_else(|| ".ai".to_string()),
         chat: message.chat.clone(),
         sender: message.sender.clone(),
+        sender_name: message.sender_name.clone(),
         sender_aliases: message.sender_aliases.clone(),
         message_id: message.id.clone(),
+        timestamp_ms: message.timestamp_ms,
+        view_once: message.content.view_once,
         command_name: routed.command_name,
         args: routed.args,
         prompt: routed.prompt,
@@ -84,8 +100,10 @@ mod tests {
         let aliases = [".ai".to_owned()];
         let mut message = IncomingMessage {
             id: "reply".into(),
+            timestamp_ms: 0,
             chat: ChatId::new("123@g.us"),
             sender: ParticipantId::new("456@lid"),
+            sender_name: Some("Rina".into()),
             sender_aliases: vec![],
             from_me: false,
             content: MessageContent {
@@ -116,8 +134,10 @@ mod tests {
         let aliases = [".ai".to_owned()];
         let mut message = IncomingMessage {
             id: "dm".into(),
+            timestamp_ms: 0,
             chat: ChatId::new("123@lid"),
             sender: ParticipantId::new("123@lid"),
+            sender_name: None,
             sender_aliases: vec![],
             from_me: false,
             content: MessageContent {

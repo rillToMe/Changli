@@ -95,7 +95,7 @@ mod tests {
         let path = "file:changli_inbox_race?mode=memory&cache=shared";
         let store = open_store(path, SessionStart::Resume).await?;
         let bot = Bot::builder().with_backend(store.clone()).build().await?;
-        let messaging = crate::build_messaging(bot.client(), Default::default(), store);
+        let messaging = crate::build_messaging(bot.client(), store);
         let chat = ChatId::new("100@g.us");
         let phone = ParticipantId::new("123@lid");
         let desktop = ParticipantId::new("123:75@lid");
@@ -108,7 +108,7 @@ mod tests {
 
         // ID yang disaring karena isi sama juga tidak boleh diputar ulang.
         let reopened = open_store(path, SessionStart::Resume).await?;
-        let restarted = crate::build_messaging(bot.client(), Default::default(), reopened);
+        let restarted = crate::build_messaging(bot.client(), reopened);
         for id in ["first", "second"] {
             assert!(
                 !restarted
@@ -172,7 +172,7 @@ mod tests {
         assert!(claim().await?);
         assert!(!claim().await?);
 
-        let fresh = Inbox::new(SqliteStore::new_for_device(path, store.device_id() + 1).await?);
+        let fresh = Inbox::new(store.database().store(store.device_id() + 1));
         assert!(
             fresh
                 .claim("chat".into(), "me".into(), "id", None, None)
